@@ -1,4 +1,4 @@
-# Project 1: AI-Powered Internal Developer Platform
+# Project 1: agentic-devops-platform (AI-Powered Internal Developer Platform)
 
 Running notes for everything we decide and build. Newest work is at the bottom of the **Build log**.
 Blueprint (visual): https://claude.ai/artifact/7dFt29EdHKATNAJShRU6Wa
@@ -132,6 +132,13 @@ aws budgets create-budget --account-id <account-id> \
   Lesson: a `.terraform-version` file in a folder overrides tfenv's default version.
 - **`gh repo create` with no options** opens an interactive wizard. Use the full command with `--public --source=. --remote=origin --push` (the same as "Push an existing local repository").
 
+### 2026-12-04: Steps 1–2 done ✅ (tools + repo)
+- Terraform upgraded with tfenv to **1.17.3**, pinned in `.terraform-version`.
+- Terragrunt **1.2.4** installed with Homebrew.
+- Repo created and pushed: https://github.com/laxmikanth80/buildwithlaks (11 files, first commit).
+- zsh: added `setopt interactivecomments` so pasted commands with `# comments` work.
+- Tip: paste one `cat > file <<'EOF' … EOF` block at a time; if you see `heredoc>`, the closing `EOF` line was missed.
+
 ---
 
 ## 4. Current step: repo + https://buildwithlaks.com
@@ -147,8 +154,8 @@ aws budgets create-budget --account-id <account-id> \
 |---|---|---|
 | 1 | Upgrade Terraform (via **tfenv**) to the latest release; install **Terragrunt** | Needed for S3 native state locking; Terragrunt for DRY environments |
 | 2 | Create GitHub repo `buildwithlaks` (monorepo) | `infra/ platform/ apps/ agents/ site/ docs/` |
-| 3 | `infra/root.hcl`: Terragrunt remote state in S3 (`use_lockfile = true`) + generated AWS provider | Terragrunt creates the versioned, encrypted state bucket on first run; no bootstrap module, no DynamoDB |
-| 4 | `infra/modules/static-site`: ACM certificate (DNS validation) | Free certificate that auto-renews |
+| 3 | `root.hcl` (repo root): Terragrunt remote state in S3 (`use_lockfile = true`) + generated AWS provider | Terragrunt creates the versioned, encrypted state bucket on first run; no bootstrap module, no DynamoDB |
+| 4 | `portfolio/infra/modules/static-site`: ACM certificate (DNS validation) | Free certificate that auto-renews |
 | 5 | Private S3 bucket + CloudFront with Origin Access Control | Bucket never public; only CloudFront can read it |
 | 6 | CloudFront: HTTP→HTTPS redirect, TLS 1.2+, security headers (HSTS) | HTTPS enforced even though `.com` doesn't force it |
 | 7 | Route 53: A/AAAA alias for apex and `www`; `www` → apex redirect | Clean single address |
@@ -159,23 +166,28 @@ aws budgets create-budget --account-id <account-id> \
 
 **Cost:** about $0.50–1/month (hosted zone already counted; S3 pennies; CloudFront and ACM free at this size).
 
-### Repo layout
+### Repo layout (changed 2026-12-04: one folder per project)
 ```
-buildwithlaks/
-├── docs/ai-platform-build-log.md   ← this file
-├── infra/
-│   ├── root.hcl        ← Terragrunt: shared S3 state + AWS provider
-│   ├── modules/
-│   │   └── static-site/  ← Terraform "recipe": S3, CloudFront, ACM, Route 53
-│   └── live/
-│       └── prod/site/    ← Terragrunt: "build static-site for buildwithlaks.com"
-├── .terraform-version  ← pins Terraform for tfenv and CI
-├── site/               ← portfolio website files
-├── platform/           ← later: Argo CD app of apps
-├── apps/               ← later: pulse/, opspilot/
-├── agents/             ← later: LangGraph + MCP servers
-└── .github/workflows/  ← CI/CD
+buildwithlaks/                       ← umbrella repo, one folder per project
+├── README.md                        ← portfolio index linking all projects
+├── root.hcl                         ← Terragrunt: shared S3 state + AWS provider for ALL projects
+├── .terraform-version  .gitignore
+├── .github/workflows/               ← GitHub only reads workflows here; path filters per project
+├── portfolio/                       ← buildwithlaks.com (shared showcase)
+│   ├── site/                        ← website files
+│   └── infra/
+│       ├── modules/static-site/     ← Terraform "recipe": S3, CloudFront, ACM, Route 53
+│       └── live/prod/site/          ← Terragrunt: "build static-site for buildwithlaks.com"
+├── agentic-devops-platform/                ← Project 1 (this build log)
+│   ├── docs/build-log.md
+│   ├── infra/modules/  infra/live/  ← EKS, lab DNS IAM, customer-demo account
+│   ├── platform/                    ← Argo CD app of apps
+│   ├── apps/                        ← pulse/, opspilot/
+│   └── agents/                      ← LangGraph + MCP servers
+├── distilled-ops-model/             ← Project 2 (later)
+└── failure-prediction-mlops/        ← Project 3 (later)
 ```
+Folder link on GitHub: `https://github.com/laxmikanth80/buildwithlaks/tree/main/agentic-devops-platform`
 
 ---
 
@@ -188,7 +200,7 @@ aws sso login
 aws sts get-caller-identity
 aws route53 list-hosted-zones
 terraform init / plan / apply / destroy
-cd infra/live/prod/site && terragrunt plan / apply   # Terragrunt runs Terraform for you
+cd portfolio/infra/live/prod/site && terragrunt plan / apply   # Terragrunt runs Terraform for you
 tfenv list / tfenv install latest / tfenv use <ver>
 ```
 
