@@ -165,46 +165,50 @@ aws budgets create-budget --account-id <account-id> \
 |---|---|---|
 | 1 | Tools: Terraform 1.17.3 (tfenv), Terragrunt 1.2.4 ✅ | |
 | 2 | App repo `buildwithlaks` ✅ | |
-| 3 | Create `buildwithlaks-infra`; move infra folders out of `buildwithlaks` | Infra isolated |
+| 3 | Create `buildwithlaks-infra`; move infra folders out of `buildwithlaks`; group projects under `projects/` ✅ | Infra isolated |
 | 4 | `common.hcl` + `account/root.hcl` (S3 state, `use_lockfile = true`, generated provider) | Terragrunt creates the encrypted, versioned state bucket on first run |
 | 5 | `account/live/dns`: **import** the hosted zone; add CAA, SPF `-all`, DMARC `p=reject` | Zone in code; nobody else can issue certs or send mail as the domain |
 | 6 | `account/live/github-oidc`: GitHub OIDC provider | One per account, shared by all projects |
-| 7 | `portfolio/modules/static-site`: ACM cert, private S3 + CloudFront (OAC), HTTPS redirect, TLS 1.2+, security headers, apex + `www` records | The site's infrastructure |
+| 7 | `projects/portfolio/modules/static-site`: ACM cert, private S3 + CloudFront (OAC), HTTPS redirect, TLS 1.2+, security headers, apex + `www` records | The site's infrastructure |
 | 8 | Deploy role for the `buildwithlaks` repo (only this bucket + invalidation) | Push to `main` deploys the site, no keys |
-| 9 | First page in `buildwithlaks/portfolio/site/` + GitHub Actions workflow | Site live |
+| 9 | First page in `buildwithlaks/projects/portfolio/site/` + GitHub Actions workflow | Site live |
 | 10 | Verify | `curl -I`, SSL Labs, securityheaders.com |
 
 **Cost:** about $0.50–1/month.
 
-### Repo layout (changed 2026-12-06: infra in its own repo)
+### Repo layout (changed 2026-12-06: infra in its own repo, projects grouped under `projects/`)
 ```
 buildwithlaks-infra/                 ← all Terraform / Terragrunt / Ansible
 ├── .terraform-version               ← pins Terraform 1.17.3
 ├── common.hcl                       ← region, state bucket, domain, default tags
-├── account/                         ← build once, never destroy
+├── account/                         ← shared AWS resources, build once, never destroy
 │   ├── root.hcl                     ← state key prefix: account/
 │   ├── modules/{dns-zone, github-oidc}
 │   └── live/{dns, github-oidc}
-├── portfolio/                       ← always on
-│   ├── root.hcl                     ← state key prefix: portfolio/
-│   ├── modules/static-site/
-│   └── live/prod/site/
-├── agentic-devops-platform/         ← Project 1
-│   ├── root.hcl                     ← state key prefix: agentic-devops-platform/
-│   ├── modules/
-│   └── live/{core, eks}/            ← core = project lifetime, eks = per session
-├── distilled-ops-model/  failure-prediction-mlops/   ← same pattern later
 ├── ansible/                         ← playbooks/roles for EC2 hosts, if needed
-└── .github/workflows/               ← terragrunt plan on PR, apply on merge (path filters)
+├── .github/workflows/               ← terragrunt plan on PR, apply on merge (path filters)
+└── projects/                        ← one folder per project, each with its own root.hcl
+    ├── portfolio/                   ← always on
+    │   ├── root.hcl                 ← state key prefix: portfolio/
+    │   ├── modules/static-site/
+    │   └── live/prod/site/
+    ├── agentic-devops-platform/     ← Project 1
+    │   ├── root.hcl                 ← state key prefix: agentic-devops-platform/
+    │   ├── modules/
+    │   └── live/{core, eks}/        ← core = project lifetime, eks = per session
+    └── distilled-ops-model/  failure-prediction-mlops/   ← same pattern later
 
-buildwithlaks/                       ← app repo
-├── portfolio/site/                  ← website files
-├── agentic-devops-platform/{docs, platform, apps, agents}
+buildwithlaks/                       ← app repo (same project paths as the infra repo)
+├── projects/
+│   ├── portfolio/site/              ← website files
+│   └── agentic-devops-platform/{docs, platform, apps, agents}
 └── .github/workflows/               ← build/test/deploy apps and site
 ```
+**State key prefix is written by hand** in each `root.hcl` (e.g. `key = "portfolio/${path_relative_to_include()}/terraform.tfstate"`), not taken from the full folder path. Renaming or moving folders later then never "loses" the state.
+
 Destroy commands (Terragrunt 1.x):
-- End of session: `cd agentic-devops-platform/live/eks && terragrunt run --all destroy`
-- Finished with Project 1: same command from `agentic-devops-platform/live`
+- End of session: `cd projects/agentic-devops-platform/live/eks && terragrunt run --all destroy`
+- Finished with Project 1: same command from `projects/agentic-devops-platform/live`
 
 ---
 
@@ -217,7 +221,7 @@ aws sso login
 aws sts get-caller-identity
 aws route53 list-hosted-zones
 terraform init / plan / apply / destroy
-cd portfolio/infra/live/prod/site && terragrunt plan / apply   # Terragrunt runs Terraform for you
+cd projects/portfolio/live/prod/site && terragrunt plan / apply   # Terragrunt runs Terraform for you
 tfenv list / tfenv install latest / tfenv use <ver>
 ```
 
