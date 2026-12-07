@@ -31,6 +31,9 @@ A production-style platform where **AI agents plan changes and open pull request
 | CD | Argo CD + Argo Rollouts | GitOps standard, safe canaries |
 | Mesh + ingress | Istio ambient + Gateway API | ingress-nginx is retired; one tool for both |
 | IaC tooling | Terraform modules + **Terragrunt** for live config | DRY state/provider config across site, lab, EKS and customer-demo environments; auto-creates the S3 state bucket |
+| Repos | `buildwithlaks-infra` (all Terraform/Terragrunt + Ansible) and `buildwithlaks` (apps, agents, site content, K8s manifests, docs) | Infra isolated with its own CI and permissions; app repo never holds cloud-wide changes |
+| Terragrunt layout | One `root.hcl` per project + shared `common.hcl` + an `account/` folder for account-wide resources | Each project builds and destroys on its own; things that exist only once per account (GitHub OIDC provider, hosted zone) live in `account/`, which is never destroyed |
+| Hosted zone | Import the existing zone into Terraform (`account/`) with `prevent_destroy` | Learn `terraform import`; deleting the zone would change the name servers and take the domain offline |
 | Order | Phase A on Multipass, then Phase B on EKS | Free development, pay only for the final version |
 | Career framing | Also aiming at Forward Deployed Engineer roles | Write each project as a customer case study |
 
@@ -149,45 +152,59 @@ aws budgets create-budget --account-id <account-id> \
 > **Constraints:** under $2/month; HTTPS only; no servers to patch; everything in code; deploys without stored cloud keys.
 > **Success:** `https://buildwithlaks.com` loads over HTTPS with an A+ security header grade, `http://` and `www` redirect, and a push to `main` updates the site within 2 minutes.
 
+### 2026-12-06: Design decisions ✅
+- **Two repos:** `buildwithlaks-infra` holds all Terraform/Terragrunt (+ Ansible for EC2 config if needed). `buildwithlaks` keeps site content, apps, agents, K8s/Argo CD manifests and docs. The site workflow in `buildwithlaks` deploys with an OIDC role that `buildwithlaks-infra` creates.
+- **One `root.hcl` per project** so each project builds and destroys on its own (own VPC, own state prefix). Shared values (region, state bucket, domain, tags) sit once in `common.hcl`.
+- **`account/` folder** for things that exist only once per AWS account and that every project uses: GitHub OIDC provider, Route 53 hosted zone, domain-wide DNS records (CAA, SPF, DMARC). Built once, never destroyed.
+- **Hosted zone is imported** into Terraform (learning `terraform import`), protected with `prevent_destroy`.
+- **Lifecycle tiers:** always on (`account/`, `portfolio/`) · project lifetime (VPC, ECR) · per session (EKS, fck-nat).
+- **No account ID in Git:** state bucket name is built with `get_aws_account_id()` at run time.
+
 ### Plan
 | # | Step | Result |
 |---|---|---|
-| 1 | Upgrade Terraform (via **tfenv**) to the latest release; install **Terragrunt** | Needed for S3 native state locking; Terragrunt for DRY environments |
-| 2 | Create GitHub repo `buildwithlaks` (monorepo) | `infra/ platform/ apps/ agents/ site/ docs/` |
-| 3 | `root.hcl` (repo root): Terragrunt remote state in S3 (`use_lockfile = true`) + generated AWS provider | Terragrunt creates the versioned, encrypted state bucket on first run; no bootstrap module, no DynamoDB |
-| 4 | `portfolio/infra/modules/static-site`: ACM certificate (DNS validation) | Free certificate that auto-renews |
-| 5 | Private S3 bucket + CloudFront with Origin Access Control | Bucket never public; only CloudFront can read it |
-| 6 | CloudFront: HTTP→HTTPS redirect, TLS 1.2+, security headers (HSTS) | HTTPS enforced even though `.com` doesn't force it |
-| 7 | Route 53: A/AAAA alias for apex and `www`; `www` → apex redirect | Clean single address |
-| 8 | DNS hardening: CAA (Amazon + Let's Encrypt only), SPF `-all`, DMARC `p=reject` | Nobody else can issue certs or send mail as you |
-| 9 | First page in `site/` | Simple HTML now; Astro later |
-| 10 | GitHub Actions + OIDC role (only this bucket + invalidation) | Push to `main` → site deploys, no keys |
-| 11 | Verify | `curl -I`, SSL Labs, securityheaders.com |
+| 1 | Tools: Terraform 1.17.3 (tfenv), Terragrunt 1.2.4 ✅ | |
+| 2 | App repo `buildwithlaks` ✅ | |
+| 3 | Create `buildwithlaks-infra`; move infra folders out of `buildwithlaks` | Infra isolated |
+| 4 | `common.hcl` + `account/root.hcl` (S3 state, `use_lockfile = true`, generated provider) | Terragrunt creates the encrypted, versioned state bucket on first run |
+| 5 | `account/live/dns`: **import** the hosted zone; add CAA, SPF `-all`, DMARC `p=reject` | Zone in code; nobody else can issue certs or send mail as the domain |
+| 6 | `account/live/github-oidc`: GitHub OIDC provider | One per account, shared by all projects |
+| 7 | `portfolio/modules/static-site`: ACM cert, private S3 + CloudFront (OAC), HTTPS redirect, TLS 1.2+, security headers, apex + `www` records | The site's infrastructure |
+| 8 | Deploy role for the `buildwithlaks` repo (only this bucket + invalidation) | Push to `main` deploys the site, no keys |
+| 9 | First page in `buildwithlaks/portfolio/site/` + GitHub Actions workflow | Site live |
+| 10 | Verify | `curl -I`, SSL Labs, securityheaders.com |
 
-**Cost:** about $0.50–1/month (hosted zone already counted; S3 pennies; CloudFront and ACM free at this size).
+**Cost:** about $0.50–1/month.
 
-### Repo layout (changed 2026-12-04: one folder per project)
+### Repo layout (changed 2026-12-06: infra in its own repo)
 ```
-buildwithlaks/                       ← umbrella repo, one folder per project
-├── README.md                        ← portfolio index linking all projects
-├── root.hcl                         ← Terragrunt: shared S3 state + AWS provider for ALL projects
-├── .terraform-version  .gitignore
-├── .github/workflows/               ← GitHub only reads workflows here; path filters per project
-├── portfolio/                       ← buildwithlaks.com (shared showcase)
-│   ├── site/                        ← website files
-│   └── infra/
-│       ├── modules/static-site/     ← Terraform "recipe": S3, CloudFront, ACM, Route 53
-│       └── live/prod/site/          ← Terragrunt: "build static-site for buildwithlaks.com"
-├── agentic-devops-platform/                ← Project 1 (this build log)
-│   ├── docs/build-log.md
-│   ├── infra/modules/  infra/live/  ← EKS, lab DNS IAM, customer-demo account
-│   ├── platform/                    ← Argo CD app of apps
-│   ├── apps/                        ← pulse/, opspilot/
-│   └── agents/                      ← LangGraph + MCP servers
-├── distilled-ops-model/             ← Project 2 (later)
-└── failure-prediction-mlops/        ← Project 3 (later)
+buildwithlaks-infra/                 ← all Terraform / Terragrunt / Ansible
+├── .terraform-version               ← pins Terraform 1.17.3
+├── common.hcl                       ← region, state bucket, domain, default tags
+├── account/                         ← build once, never destroy
+│   ├── root.hcl                     ← state key prefix: account/
+│   ├── modules/{dns-zone, github-oidc}
+│   └── live/{dns, github-oidc}
+├── portfolio/                       ← always on
+│   ├── root.hcl                     ← state key prefix: portfolio/
+│   ├── modules/static-site/
+│   └── live/prod/site/
+├── agentic-devops-platform/         ← Project 1
+│   ├── root.hcl                     ← state key prefix: agentic-devops-platform/
+│   ├── modules/
+│   └── live/{core, eks}/            ← core = project lifetime, eks = per session
+├── distilled-ops-model/  failure-prediction-mlops/   ← same pattern later
+├── ansible/                         ← playbooks/roles for EC2 hosts, if needed
+└── .github/workflows/               ← terragrunt plan on PR, apply on merge (path filters)
+
+buildwithlaks/                       ← app repo
+├── portfolio/site/                  ← website files
+├── agentic-devops-platform/{docs, platform, apps, agents}
+└── .github/workflows/               ← build/test/deploy apps and site
 ```
-Folder link on GitHub: `https://github.com/laxmikanth80/buildwithlaks/tree/main/agentic-devops-platform`
+Destroy commands (Terragrunt 1.x):
+- End of session: `cd agentic-devops-platform/live/eks && terragrunt run --all destroy`
+- Finished with Project 1: same command from `agentic-devops-platform/live`
 
 ---
 
