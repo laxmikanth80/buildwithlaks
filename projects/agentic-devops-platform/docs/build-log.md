@@ -212,6 +212,44 @@ aws budgets create-budget --account-id <account-id> \
 - Gotcha: a GitHub `environment:` in the job changes the token `sub` to `repo:…:environment:<name>`; the trust policy would then need updating.
 - zsh gotchas: `$VAR:role` is read as a zsh modifier (`:r`) — write `${VAR}:role`; zsh doesn't split unquoted `$1` into words like bash.
 
+### 2026-12-09: Step 9 done ✅ — site deployed by GitHub Actions over OIDC
+- `buildwithlaks/projects/portfolio/site/`: `index.html`, `404.html`, `css/site.css`, `favicon.svg`. No inline `<style>`/`style=""`/`<script>` because our CSP only allows files from our own domain.
+- `.github/workflows/deploy-site.yml`: on push to `main` (path filter on the site + workflow), `permissions: id-token: write`, `concurrency`, `actions/checkout@v7`, `aws-actions/configure-aws-credentials@v6` → `aws s3 sync --delete` → `create-invalidation /*`.
+- Repo settings: secrets `AWS_DEPLOY_ROLE_ARN`, `SITE_BUCKET` (contain the account ID → masked in public logs); variable `CF_DISTRIBUTION_ID`. UI: repo → Settings → Secrets and variables → Actions.
+- Result: title served, `/nope` → **404** (custom page), CSS and favicon served with the right content types, old `/test/` gone (sync `--delete` + invalidation).
+
+**Failure 1: `Not authorized to perform sts:AssumeRoleWithWebIdentity`**
+- Cause: GitHub's **immutable OIDC subject** is on for this repo (`use_immutable_subject: true`). The token's `sub` is `repo:laxmikanth80@40916813/buildwithlaks@1483691063:ref:refs/heads/main` (owner/repo numeric IDs), not `repo:laxmikanth80/buildwithlaks:ref:refs/heads/main`.
+- Why GitHub does it: names can be re-registered after a rename/delete; numeric IDs are never reused → a look-alike repo can't match.
+- Fix: module input `github_repo_subject = "laxmikanth80@40916813/buildwithlaks@1483691063"`, trust `sub = repo:<subject>:ref:refs/heads/main`. Plan was 1 in-place change. Then `gh run rerun <id>`.
+- Find the prefix: `gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq .sub_claim_prefix` (no page in the web UI).
+
+### OIDC troubleshooting runbook
+1. **Which step failed?** The credentials step = *trust* problem (who). A later step with `AccessDenied` = *permission* problem (what).
+2. **Read the error text:**
+   | Error | Usual cause |
+   |---|---|
+   | `Not authorized to perform sts:AssumeRoleWithWebIdentity` | `sub`/`aud` don't match the trust policy, or wrong role ARN in the secret |
+   | `Could not load credentials` / `ACTIONS_ID_TOKEN_REQUEST_URL` missing | workflow lacks `permissions: id-token: write` |
+   | `No OpenIDConnect provider found` | provider missing in the account (step 6) |
+   | `Incorrect token audience` | `aud` not in the provider's `client_id_list` |
+   | `AccessDenied` on s3/cloudfront | permission policy (bucket vs `bucket/*`, wrong ARN) |
+3. **Compare both sides of the trust check:**
+   - AWS side: `aws iam get-role --role-name <role> --query Role.AssumeRolePolicyDocument`
+   - GitHub side: `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`, or print the real token claims in a debug step (below).
+4. **CloudTrail** → Event history → event name `AssumeRoleWithWebIdentity` shows failed attempts and the error code.
+5. Logs: `gh run view <id> --log-failed`; re-run: `gh run rerun <id>`.
+
+Debug step that prints the token's claims (not the token itself) — add temporarily, remove after:
+```yaml
+- name: Debug OIDC claims
+  run: |
+    curl -sH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+      "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" \
+      | jq -r .value \
+      | jq -R 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson | {sub, aud, repository, ref, environment}'
+```
+
 ---
 
 ## 4. Current step: repo + https://buildwithlaks.com
@@ -241,7 +279,7 @@ aws budgets create-budget --account-id <account-id> \
 | 6 | `account/live/github-oidc`: GitHub OIDC provider ✅ | One per account, shared by all projects |
 | 7 | ✅ `projects/portfolio/modules/static-site`: ACM cert, private S3 + CloudFront (OAC), HTTPS redirect, TLS 1.2+, security headers, apex + `www` records | The site's infrastructure |
 | 8 | ✅ Deploy role for the `buildwithlaks` repo (only this bucket + invalidation) | Push to `main` deploys the site, no keys |
-| 9 | First page in `buildwithlaks/projects/portfolio/site/` + GitHub Actions workflow | Site live |
+| 9 | ✅ First page in `buildwithlaks/projects/portfolio/site/` + GitHub Actions workflow | Site live |
 | 10 | Verify | `curl -I`, SSL Labs, securityheaders.com |
 
 **Cost:** about $0.50–1/month.
