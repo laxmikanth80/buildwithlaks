@@ -1,0 +1,46 @@
+name: deploy-site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "projects/portfolio/site/**"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch: {}          # "Run workflow" button in the Actions tab
+
+permissions:
+  id-token: write                # allow this job to request a GitHub OIDC token
+  contents: read                 # read the repo, nothing else
+
+concurrency:
+  group: deploy-site
+  cancel-in-progress: false      # never stop a deploy halfway; queue the next one
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Get AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Who am I
+        run: aws sts get-caller-identity --query Arn --output text
+
+      - name: Upload site to S3
+        run: >
+          aws s3 sync projects/portfolio/site "s3://${{ secrets.SITE_BUCKET }}"
+          --delete --only-show-errors
+
+      - name: Clear CloudFront cache
+        run: >
+          aws cloudfront create-invalidation
+          --distribution-id "${{ vars.CF_DISTRIBUTION_ID }}"
+          --paths "/*"
+          --query 'Invalidation.[Id,Status]' --output text

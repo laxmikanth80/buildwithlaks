@@ -142,6 +142,76 @@ aws budgets create-budget --account-id <account-id> \
 - zsh: added `setopt interactivecomments` so pasted commands with `# comments` work.
 - Tip: paste one `cat > file <<'EOF' … EOF` block at a time; if you see `heredoc>`, the closing `EOF` line was missed.
 
+### 2026-12-06: Step 4 done ✅ (Terragrunt wiring + state bucket)
+- `common.hcl` (repo root): region, domain, state bucket `buildwithlaks-tfstate-<account-id>` (ID looked up with `get_aws_account_id()`), default tags.
+- `account/root.hcl`: S3 remote state (key `account/<unit path>/terraform.tfstate`, `encrypt`, `use_lockfile`) and a generated AWS provider with default tags + `Project = account`.
+- First unit `account/live/dns/terragrunt.hcl` only includes the root config.
+- `terragrunt render` shows the merged config; `terragrunt backend bootstrap` created the bucket (Terragrunt 1.x no longer creates it silently during `init`).
+- Verified: versioning Enabled, all 4 public-access blocks true, encryption `aws:kms`.
+- Terragrunt-generated `backend.tf` / `provider.tf` are never committed; they're rebuilt each run.
+
+### 2026-12-06: Step 5 done ✅ (hosted zone imported)
+- Module `account/modules/dns-zone`: `aws_route53_zone` with `prevent_destroy`, plus CAA (`amazon.com`, `letsencrypt.org`), apex TXT `v=spf1 -all`, `_dmarc` TXT `p=reject`. AWS provider pinned `~> 6.75`.
+- Unit `account/live/dns`: Terragrunt `generate "import"` writes an `import { to = aws_route53_zone.this, id = "<zone-id>" }` block into the root module. Plan showed **1 to import, 3 to add, 0 to change, 0 to destroy**.
+- **Import = adopting, not creating.** Without it Terraform would create a second zone with different name servers, and the domain would keep pointing at the old one.
+- `import` block (Terraform 1.5+) vs `terraform import` command: the block shows up in `plan` and can be reviewed in a PR; the command writes to state immediately with no preview.
+- `zone_comment` was set to the existing comment ("HostedZone created by Route53 Registrar") so the first plan showed a pure import with no changes.
+- Verified: one zone only, registrar name servers == zone name servers, tags applied, records answer from Route 53 and public resolvers.
+- **Gotcha:** an empty `dig` answer right after apply can be negative caching (a resolver remembers "no record" for up to the SOA TTL, 900 s here). Ask the authoritative server directly: `dig TXT buildwithlaks.com @ns-200.awsdns-25.com`.
+- `.terraform.lock.hcl` is committed (pins the exact provider build for CI).
+
+- Removed the one-time import block, then `rm -rf .terragrunt-cache` (removing a `generate` block does not delete a file it already wrote into the cache). `plan` → **No changes**.
+- `plan -destroy` → **Error: Instance cannot be destroyed** — `prevent_destroy` stops the *whole* plan, so the records were not deleted either. Limits: it only guards against destroy via Terraform, and deleting the resource block from code removes the guard with it — that's what PR review is for.
+- `tags = {}` but `tags_all` has 4 tags: `tags` = set on the resource itself, `tags_all` = resource tags + provider `default_tags`.
+
+### 2026-12-06: Existing GitHub role left as-is
+- Found an older IAM role (March 2026, not in Terraform) that lets the `main` branch of my `aws-mlops-platform` repo use one DVC S3 bucket. It trusts the GitHub OIDC provider, which no longer existed.
+- Decision: **leave it as-is**. Our projects get their own new roles (step 8).
+- Side effect to remember: once step 6 creates the provider, that old role works again, because the provider ARN is the same (it is built from the URL). Its access is limited to that one bucket.
+
+### 2026-12-06: Step 6 done ✅ (GitHub OIDC provider)
+- Module `account/modules/github-oidc`: `aws_iam_openid_connect_provider` with url `https://token.actions.githubusercontent.com` and audience `sts.amazonaws.com`. No thumbprint in code; AWS filled one in itself, and it isn't used to check GitHub tokens anymore.
+- State: `account/live/github-oidc/terraform.tfstate`. `terragrunt run --all plan` from `account/` plans both units.
+- **How OIDC works (conference badge analogy):** GitHub signs a short-lived token (JWT) for each job → the job calls STS `AssumeRoleWithWebIdentity` → STS checks the provider exists for the token's `iss`, the signature is GitHub's, `aud` = `sts.amazonaws.com`, and the role's trust policy allows the `sub` → it returns 1-hour credentials. No AWS keys stored in GitHub.
+- **The rule that matters:** the provider trusts *all* of GitHub. Every role must pin `sub`, e.g. `repo:laxmikanth80/buildwithlaks:ref:refs/heads/main`. A role with no `sub` condition can be used by any GitHub repo in the world.
+- The workflow needs `permissions: id-token: write`; then `aws-actions/configure-aws-credentials` with `role-to-assume`.
+- Same idea as EKS IRSA (cluster OIDC issuer → IAM role for a pod).
+
+### 2026-12-07: Step 7a–7b done ✅ (portfolio root.hcl + ACM certificate)
+- `projects/portfolio/root.hcl`: same as `account/root.hcl` with `project = "portfolio"` → state `portfolio/live/prod/site/terraform.tfstate`, tag `Project = portfolio`. Duplication is deliberate (each project self-contained); shared values come from `common.hcl`.
+- Module `projects/portfolio/modules/static-site`, one file per service: `dns.tf` (zone **looked up** with a `data` source, never managed here), `acm.tf` (certificate for apex + `www`, DNS validation records via `for_each`, `aws_acm_certificate_validation` wait step, `create_before_destroy`).
+- Certificate **ISSUED** for `buildwithlaks.com` + `www.buildwithlaks.com`. The two `_<hash>` CNAME records must stay: ACM uses them to auto-renew.
+- `RenewalEligibility: INELIGIBLE` is normal until the certificate is attached to CloudFront (ACM only renews certificates that are in use).
+- `data` vs `resource`: `resource` = Terraform creates and owns it; `data` = read-only lookup. A portfolio destroy can never touch the zone.
+
+### 2026-12-07: Step 7c done ✅ (private S3 + CloudFront)
+- `s3.tf`: bucket `buildwithlaks-com-site-<account-id>` (dashes, not dots), all 4 public-access blocks, `BucketOwnerEnforced` (ACLs off), SSE-S3 (AES256, so CloudFront needs no KMS permission), `force_destroy` (files rebuilt from Git). Bucket policy: `s3:GetObject` only for `cloudfront.amazonaws.com` **with `AWS:SourceArn` = this distribution**, plus deny non-HTTPS.
+- `cloudfront.tf`: Origin Access Control (SigV4 signing; replaces legacy OAI), aliases apex + `www`, managed `CachingOptimized` policy, `redirect-to-https`, HTTP/2+3, IPv6, `PriceClass_100`, TLS 1.2+ `sni-only` with the ACM certificate, 403 → `/404.html` (404 status).
+- Outputs for later steps: bucket name/ARN, distribution ID/ARN/domain, CloudFront hosted zone ID.
+- Gotcha: `InvalidGrantException ... get_aws_account_id` = SSO session expired (8 h). Run `aws sso login`; helper `awsok` in `~/.zshrc`.
+- Verified with a test `index.html`: through CloudFront **200** (`x-cache: Hit from cloudfront` on the 2nd request); `http://` → **301** to `https://`; direct bucket URL → **403**; missing page → 403 for now (no `/404.html` yet, comes in step 9).
+
+### 2026-12-07: Step 7d done ✅ (security headers + viewer-request function)
+- `headers.tf`: response headers policy — HSTS 1 year + `includeSubDomains` (no `preload` yet: hard to undo), CSP from variable `content_security_policy` (default `'self'` only), `X-Frame-Options: DENY`, `nosniff`, `strict-origin-when-cross-origin`, `X-XSS-Protection: 0`, custom `Permissions-Policy`.
+- CloudFront Function `functions/viewer-request.js` (cloudfront-js-2.0, viewer-request): `www.` → 301 to apex keeping path + query; `/path/` and `/path` → `/path/index.html` (needed because the private S3 REST origin has no "index document" feature).
+- Neither the function nor the headers policy touches S3 — the bucket policy (7c) is unchanged; only the distribution reads S3 via OAC. Order per request: function → cache → S3 (OAC) → headers policy → browser.
+- Tested before DNS with `curl --resolve <host>:443:<cloudfront-ip>`: all 7 headers present; `www` → 301 `https://buildwithlaks.com/about?...` (query order may change, harmless); `/test/` and `/test` both serve `/test/index.html`; `http://` → 301 https.
+
+### 2026-12-07: Step 7e done ✅ — https://buildwithlaks.com is live
+- `dns.tf`: Route 53 **alias** A + AAAA records for apex and `www` → CloudFront (`for_each` over `toset([domain, "www.domain"])`). Records live in the account's zone but are owned by the portfolio state; destroying portfolio removes only these 4 records.
+- Why alias, not CNAME: the apex can't be a CNAME (it must hold NS/SOA); alias looks like plain A/AAAA to the internet, follows CloudFront's changing IPs, no extra lookup, free queries. `alias.zone_id` = CloudFront's global zone, taken from the distribution output.
+- Verified: A and AAAA resolve publicly; `https://buildwithlaks.com` → 200 with all security headers, IPv6 works; `www` → 301 apex; `http` → 301 https; certificate CN=buildwithlaks.com issued by Amazon, valid to Jun 2027 (auto-renews).
+- **Lesson — edge cache:** after `aws s3 rm` of `/test/index.html`, CloudFront still served it (`x-cache: Hit from cloudfront`, `age: 672`). Deleting from S3 doesn't clear edge copies; they live until the TTL (up to 24 h with CachingOptimized) or an invalidation: `aws cloudfront create-invalidation --distribution-id <id> --paths "/test/*"`. The deploy workflow (step 9) will invalidate after each sync.
+
+### 2026-12-08: Step 8 done ✅ (GitHub deploy role)
+- Module `projects/portfolio/modules/github-deploy-role`, unit `projects/portfolio/live/prod/deploy-role` → role `portfolio-site-deploy`.
+- **Trust policy (who):** federated OIDC provider (looked up with a `data` source by URL), `aud = sts.amazonaws.com`, `sub = repo:laxmikanth80/buildwithlaks:ref:refs/heads/main` with **StringEquals** (no wildcards). Max session 1 h.
+- **Permission policy (what), inline:** `s3:ListBucket` on the bucket ARN; `s3:PutObject` + `s3:DeleteObject` on `bucket/*`; `cloudfront:CreateInvalidation` + `GetInvalidation` on the one distribution. No `GetObject` (sync compares by listing).
+- Values from other units: shared `account/` resources → `data` lookup (no coupling); same-project `site` outputs → Terragrunt **`dependency`** block (also sets order: site before deploy-role). `mock_outputs` only for init/validate/plan on a fresh setup.
+- Verified with `aws iam simulate-principal-policy`: Put/Delete on site objects **allowed**, ListBucket and invalidation **allowed**; GetObject on the site, anything on the state bucket, `ec2:RunInstances`, `iam:CreateUser` → **implicitDeny** (nothing allows it = denied).
+- Gotcha: a GitHub `environment:` in the job changes the token `sub` to `repo:…:environment:<name>`; the trust policy would then need updating.
+- zsh gotchas: `$VAR:role` is read as a zsh modifier (`:r`) — write `${VAR}:role`; zsh doesn't split unquoted `$1` into words like bash.
+
 ---
 
 ## 4. Current step: repo + https://buildwithlaks.com
@@ -166,11 +236,11 @@ aws budgets create-budget --account-id <account-id> \
 | 1 | Tools: Terraform 1.17.3 (tfenv), Terragrunt 1.2.4 ✅ | |
 | 2 | App repo `buildwithlaks` ✅ | |
 | 3 | Create `buildwithlaks-infra`; move infra folders out of `buildwithlaks`; group projects under `projects/` ✅ | Infra isolated |
-| 4 | `common.hcl` + `account/root.hcl` (S3 state, `use_lockfile = true`, generated provider) | Terragrunt creates the encrypted, versioned state bucket on first run |
-| 5 | `account/live/dns`: **import** the hosted zone; add CAA, SPF `-all`, DMARC `p=reject` | Zone in code; nobody else can issue certs or send mail as the domain |
-| 6 | `account/live/github-oidc`: GitHub OIDC provider | One per account, shared by all projects |
-| 7 | `projects/portfolio/modules/static-site`: ACM cert, private S3 + CloudFront (OAC), HTTPS redirect, TLS 1.2+, security headers, apex + `www` records | The site's infrastructure |
-| 8 | Deploy role for the `buildwithlaks` repo (only this bucket + invalidation) | Push to `main` deploys the site, no keys |
+| 4 | `common.hcl` + `account/root.hcl` (S3 state, `use_lockfile = true`, generated provider) ✅ | Terragrunt creates the encrypted, versioned state bucket on first run |
+| 5 | `account/live/dns`: **import** the hosted zone; add CAA, SPF `-all`, DMARC `p=reject` ✅ | Zone in code; nobody else can issue certs or send mail as the domain |
+| 6 | `account/live/github-oidc`: GitHub OIDC provider ✅ | One per account, shared by all projects |
+| 7 | ✅ `projects/portfolio/modules/static-site`: ACM cert, private S3 + CloudFront (OAC), HTTPS redirect, TLS 1.2+, security headers, apex + `www` records | The site's infrastructure |
+| 8 | ✅ Deploy role for the `buildwithlaks` repo (only this bucket + invalidation) | Push to `main` deploys the site, no keys |
 | 9 | First page in `buildwithlaks/projects/portfolio/site/` + GitHub Actions workflow | Site live |
 | 10 | Verify | `curl -I`, SSL Labs, securityheaders.com |
 

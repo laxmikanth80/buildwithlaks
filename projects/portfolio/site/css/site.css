@@ -1,0 +1,23 @@
+:root {
+  --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --accent: #0969da; --card: #f6f8fa;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --accent: #4493f8; --card: #161b22; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; max-width: 52rem; padding: 3rem 1.25rem;
+  font: 1.05rem/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg); color: var(--fg);
+}
+h1 { font-size: 2.2rem; margin: 0; }
+.tagline { color: var(--muted); font-size: 1.2rem; margin-top: .5rem; }
+h2 { margin-top: 2.5rem; }
+a { color: var(--accent); }
+.projects { list-style: none; padding: 0; display: grid; gap: 1rem; }
+.projects li { background: var(--card); border-radius: .75rem; padding: 1rem 1.25rem; }
+.projects h3 { margin: 0 0 .25rem; }
+.projects p { margin: .25rem 0; }
+.status { color: var(--muted); font-size: .9rem; }
+footer { margin-top: 3rem; color: var(--muted); font-size: .9rem; }
