@@ -250,9 +250,18 @@ Debug step that prints the token's claims (not the token itself) — add tempora
       | jq -R 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson | {sub, aud, repository, ref, environment}'
 ```
 
+### 2026-12-09: Step 10 done ✅ — buildwithlaks.com complete
+- Grades: **SSL Labs A+**, **securityheaders.com A+**, **Mozilla Observatory A+** (recorded in the `buildwithlaks-infra` README).
+- Terminal checks: TLS 1.1 refused; TLS 1.2 and 1.3 accepted (`openssl s_client -tls1_3`); HTTP/3 advertised (`alt-svc: h3`).
+- Gotcha: macOS's built-in curl (SecureTransport/LibreSSL) can't force TLS 1.3 with `--tlsv1.3`, so it reports a failure. Use `openssl s_client -tls1_3` instead.
+- Cost allocation tags: activate `Project` in Billing → Cost allocation tags (takes up to 24 h to show in Cost Explorer).
+- Not done (optional later): DNSSEC (Route 53 + KMS key, ~$1/month).
+
+**Decision: secrets tooling.** Keep GitHub secrets/variables for the deploy config (it is configuration, not credentials — OIDC removed the credentials). Later: have Terraform's GitHub provider write them when infra CI is added. **Vault/OpenBao** is a candidate for P1 Phase A on Multipass for *dynamic database credentials* (Pulse/Postgres), where it solves a real problem; not on EKS-only, because the cluster runs in sessions.
+
 ---
 
-## 4. Current step: repo + https://buildwithlaks.com
+## 4. Done ✅ (2026-12-09): repo + https://buildwithlaks.com
 
 ### Customer brief (FDE exercise)
 > **Customer:** Laks, a platform engineer building a public portfolio.
@@ -280,7 +289,7 @@ Debug step that prints the token's claims (not the token itself) — add tempora
 | 7 | ✅ `projects/portfolio/modules/static-site`: ACM cert, private S3 + CloudFront (OAC), HTTPS redirect, TLS 1.2+, security headers, apex + `www` records | The site's infrastructure |
 | 8 | ✅ Deploy role for the `buildwithlaks` repo (only this bucket + invalidation) | Push to `main` deploys the site, no keys |
 | 9 | ✅ First page in `buildwithlaks/projects/portfolio/site/` + GitHub Actions workflow | Site live |
-| 10 | Verify | `curl -I`, SSL Labs, securityheaders.com |
+| 10 | ✅ Verify | `curl -I`, SSL Labs, securityheaders.com |
 
 **Cost:** about $0.50–1/month.
 
