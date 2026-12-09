@@ -254,7 +254,7 @@ Debug step that prints the token's claims (not the token itself) — add tempora
 - Grades: **SSL Labs A+**, **securityheaders.com A+**, **Mozilla Observatory A+** (recorded in the `buildwithlaks-infra` README).
 - Terminal checks: TLS 1.1 refused; TLS 1.2 and 1.3 accepted (`openssl s_client -tls1_3`); HTTP/3 advertised (`alt-svc: h3`).
 - Gotcha: macOS's built-in curl (SecureTransport/LibreSSL) can't force TLS 1.3 with `--tlsv1.3`, so it reports a failure. Use `openssl s_client -tls1_3` instead.
-- Cost allocation tags: activate `Project` in Billing → Cost allocation tags (takes up to 24 h to show in Cost Explorer).
+- Cost allocation tags `Project` and `ManagedBy` **activated** (Billing → Cost allocation tags; new console = one list with a search box, user tags show as Type "Resource"). Cost Explorer → Group by → Tag → Project after ~24 h. "Backfill tags" can apply them to earlier months.
 - Not done (optional later): DNSSEC (Route 53 + KMS key, ~$1/month).
 
 **Decision: secrets tooling.** Keep GitHub secrets/variables for the deploy config (it is configuration, not credentials — OIDC removed the credentials). Later: have Terraform's GitHub provider write them when infra CI is added. **Vault/OpenBao** is a candidate for P1 Phase A on Multipass for *dynamic database credentials* (Pulse/Postgres), where it solves a real problem; not on EKS-only, because the cluster runs in sessions.
