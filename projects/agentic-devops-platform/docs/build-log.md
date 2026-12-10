@@ -259,6 +259,40 @@ Debug step that prints the token's claims (not the token itself) — add tempora
 
 **Decision: secrets tooling.** Keep GitHub secrets/variables for the deploy config (it is configuration, not credentials — OIDC removed the credentials). Later: have Terraform's GitHub provider write them when infra CI is added. **Vault/OpenBao** is a candidate for P1 Phase A on Multipass for *dynamic database credentials* (Pulse/Postgres), where it solves a real problem; not on EKS-only, because the cluster runs in sessions.
 
+### 2026-12-09 → 12-10: Infra CI for `buildwithlaks-infra` (CI-1 … CI-5) ✅
+Flow: **branch → PR → plan comment → review → merge → infra-apply waits → I approve → apply.** No laptop credentials in the loop.
+
+- **CI-1: two OIDC roles** (`account/live/github-infra-ci`).
+  - `infra-ci-plan`: ReadOnlyAccess + write `*.tflock` only + deny SSM/Secrets Manager reads; trusts `sub = repo:<immutable>:pull_request`.
+  - `infra-ci-apply`: AdministratorAccess; trusts only `sub = repo:<immutable>:environment:production`.
+  - Why two: `terraform plan` runs *unreviewed* PR code (providers, `external` data source…), so PRs only ever get read-only.
+- **CI-2: GitHub gates** (done with `gh api`, no files).
+  - Environment `production`: required reviewer = me, self-review allowed (solo), deployment branches = `main` only.
+  - `AWS_PLAN_ROLE_ARN` = repo secret; `AWS_APPLY_ROLE_ARN` = *environment* secret (only visible after approval).
+  - Ruleset `protect-main`: PR required (0 approvals), no force-push, no delete.
+  - Fork PR workflows need approval for all outside contributors.
+- **CI-3: `infra-plan.yml` + `.github/scripts/plan.sh`** on every PR.
+  - Plans only the areas the PR touched (`account/`, `projects/<name>/`); `common.hcl` / `.terraform-version` / `.github/` → everything.
+  - One PR comment, updated in place (hidden `<!-- infra-plan -->` marker): `+add ~change -destroy` table + collapsible plan per unit.
+  - Account ID masked in logs and replaced with `<ACCOUNT_ID>` in the comment (public repo).
+  - Plan JSON stays on the runner for CI-6 — **not** an artifact: `show -json` contains sensitive values in clear text, and public-repo artifacts are downloadable.
+- **CI-4: `infra-apply.yml` + `apply.sh`** on push to `main` (paths: `account/**`, `projects/**`, `common.hcl`, `.terraform-version`).
+  - `environment: production` → waits for approval; `terragrunt run --all apply` per changed area (respects dependency order); `concurrency` with no cancel.
+  - Shared pieces so plan and apply can't drift: composite action `.github/actions/setup-iac-tools` (Terraform from `.terraform-version`, Terragrunt 1.2.4 checksum-verified) and `changed-areas.sh`.
+  - Correction to my mental model: environment approval gates the **job start**; a job can't pause midway. So what I approve is the **PR plan**, and the apply job re-plans + `-auto-approve`.
+- **CI-5: end-to-end test + lock-down.**
+  - Ruleset now requires check `plan` (from GitHub Actions, app id 15368) and **branch up to date** before merge → the PR plan always matches what lands on main.
+  - Test: zone comment change → plan `~1` → merge → approved → `Apply complete! 0 added, 1 changed, 0 destroyed`. Verified in Route 53.
+
+**Where the approval rule lives:** not in the workflow file. The YAML only says `environment: production`; the rules (reviewers, allowed branches, secrets) are repo settings → Settings → Environments → production. Three things must all line up: the GitHub environment rules, the environment-only secret, and the AWS trust policy on `sub`.
+
+**Gotchas:**
+- `terraform plan` writes no file unless `-out=<file>`. The `.tfplan` is binary; read it with `terraform show` (text) / `show -json`. With Terragrunt use an **absolute** path, because Terraform runs inside `.terragrunt-cache/`.
+- `terragrunt run --tf-forward-stdout` removes Terragrunt's `STDOUT terraform:` log prefixes (clean plan text for the comment).
+- `hashicorp/setup-terraform` needs `terraform_wrapper: false`, or it breaks Terragrunt.
+- A required check must run on **every** PR: no `paths:` filter on `infra-plan`, or README-only PRs would wait forever.
+- To-do: `TG_NO_COLOR=true` in apply (colour codes in logs).
+
 ---
 
 ## 4. Done ✅ (2026-12-09): repo + https://buildwithlaks.com
@@ -331,6 +365,9 @@ Destroy commands (Terragrunt 1.x):
 
 ## 5. Concepts added from my AI-agents course
 _(none yet)_
+
+### Ideas backlog
+- **AI Terraform plan reviewer — DECIDED: v1 in infra CI as step CI-6 (plan JSON → redact → LLM → advisory PR comment); v2 as an OpsPilot agent in P1 Layer 5/6 (2026-12-09):** infra CI saves the plan as JSON (`terraform show -json`) → an OpsPilot agent reviews it before the human approval click: flags destroys/replacements, IAM permissions getting wider, anything made public, cost change (Infracost), and suggests fixes as PR comments or a fix PR. Also explains failed applies. The agent never applies (core rule). Redact the plan before sending it to the LLM; promptfoo evals with known-bad plans. LLM choice later (via LiteLLM).
 
 ## 6. Useful commands
 ```bash
