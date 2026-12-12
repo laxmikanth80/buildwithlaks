@@ -283,6 +283,15 @@ Flow: **branch → PR → plan comment → review → merge → infra-apply wait
 - **CI-5: end-to-end test + lock-down.**
   - Ruleset now requires check `plan` (from GitHub Actions, app id 15368) and **branch up to date** before merge → the PR plan always matches what lands on main.
   - Test: zone comment change → plan `~1` → merge → approved → `Apply complete! 0 added, 1 changed, 0 destroyed`. Verified in Route 53.
+- **CI-6 (2026-12-11 → 12-12): AI plan review v1 + post-apply verification.**
+  - **Model: Amazon Nova Micro on Bedrock** (`amazon.nova-micro-v1:0`), called with the model-agnostic **Converse API** (`boto3`). Chosen for cost (~$0.001/review: 1,490 in / 88 out tokens on the first real run). Upgrade = add the model ID to `ai_review_model_ids` (IAM) + change `AI_REVIEW_MODEL` (workflow).
+  - **No API key:** the plan job's OIDC credentials call Bedrock. `infra-ci-plan` got an inline policy allowing only `bedrock:InvokeModel` on `arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0` (foundation-model ARNs have no account ID). Shipped as a Terraform PR through the pipeline itself.
+  - `ai_review.py`: plan JSON → keep only changed resources → mask Terraform-sensitive values → Converse with a forced `submit_review` tool (structured output) and `temperature: 0` → second PR comment (`<!-- ai-plan-review -->`). Advisory: `continue-on-error`, never a required check; errors show only the error code (raw AWS messages can contain ARNs).
+  - `verify.sh` after apply: re-plan each applied unit with `-detailed-exitcode` (0 = AWS matches code, 2 = drift) + smoke test of the site (200 / 301 / 301, with retries) when portfolio is applied. Results go to the run **Summary** page.
+  - CI-6d: `apply-comment.sh` posts **✅ Applied and verified** (or ❌) on the merged PR. A push event has no PR number, so it looks it up: `gh api repos/<repo>/commits/<sha>/pulls` (squash commit → PR). Needs `pull-requests: write`.
+  - PR #6 shows the full story: plan comment → 🤖 AI review 🟢 low → ✅ applied and verified.
+  - Considered and rejected: Anthropic API key (a stored secret), Claude Haiku 5.5 on Bedrock (needs a model-access request; revisit when reviews need more depth).
+  - Concepts: `concurrency` (plan: one group per PR, cancel old runs; apply: one repo-wide group, never cancel). Rule: cancel reads freely, never cancel writes.
 
 **Where the approval rule lives:** not in the workflow file. The YAML only says `environment: production`; the rules (reviewers, allowed branches, secrets) are repo settings → Settings → Environments → production. Three things must all line up: the GitHub environment rules, the environment-only secret, and the AWS trust policy on `sub`.
 
@@ -291,7 +300,7 @@ Flow: **branch → PR → plan comment → review → merge → infra-apply wait
 - `terragrunt run --tf-forward-stdout` removes Terragrunt's `STDOUT terraform:` log prefixes (clean plan text for the comment).
 - `hashicorp/setup-terraform` needs `terraform_wrapper: false`, or it breaks Terragrunt.
 - A required check must run on **every** PR: no `paths:` filter on `infra-plan`, or README-only PRs would wait forever.
-- To-do: `TG_NO_COLOR=true` in apply (colour codes in logs).
+- `TG_NO_COLOR=true` (done in CI-6) removes colour codes from the logs.
 
 ---
 
