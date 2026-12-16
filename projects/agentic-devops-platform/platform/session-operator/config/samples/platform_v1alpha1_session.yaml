@@ -1,0 +1,7 @@
+apiVersion: platform.buildwithlaks.com/v1alpha1
+kind: Session
+metadata:
+  name: adp-eks
+spec:
+  keepUntil: "2026-12-15T23:00:00Z"
+  # drainTimeout and protectedNamespaces get their defaults from the CRD
