@@ -27,6 +27,10 @@ spec:
       name: LBs
       priority: 1
       type: integer
+    - jsonPath: .status.remaining.namespaces
+      name: NS
+      priority: 1
+      type: integer
     - jsonPath: .status.remaining.volumes
       name: Volumes
       priority: 1

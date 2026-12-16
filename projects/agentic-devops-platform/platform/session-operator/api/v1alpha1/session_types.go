@@ -114,6 +114,7 @@ type SessionStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Keep-Until",type=string,JSONPath=`.spec.keepUntil`
 // +kubebuilder:printcolumn:name="LBs",type=integer,JSONPath=`.status.remaining.loadBalancers`,priority=1
+// +kubebuilder:printcolumn:name="NS",type=integer,JSONPath=`.status.remaining.namespaces`,priority=1
 // +kubebuilder:printcolumn:name="Volumes",type=integer,JSONPath=`.status.remaining.volumes`,priority=1
 // +kubebuilder:printcolumn:name="Nodes",type=integer,JSONPath=`.status.remaining.nodeClaims`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
