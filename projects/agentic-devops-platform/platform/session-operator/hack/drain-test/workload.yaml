@@ -1,0 +1,35 @@
+# Fake "cloud-backed" workload. kind has no AWS Load Balancer Controller, so the
+# finalizer lb.example/cleanup stands in for the real one
+# (service.k8s.aws/resources): the Service cannot disappear until "the
+# controller" (you, with kubectl patch) removes it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: demo
+  finalizers:
+    - lb.example/cleanup
+spec:
+  type: LoadBalancer
+  selector:
+    app: web
+  ports:
+    - port: 80
+---
+# A LoadBalancer in a PROTECTED namespace: the namespace survives, the LB does not.
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge
+  namespace: default
+spec:
+  type: LoadBalancer
+  selector:
+    app: edge
+  ports:
+    - port: 80

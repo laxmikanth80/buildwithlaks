@@ -129,11 +129,14 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 		now := metav1.Now()
 		sess.Status.DrainStartedAt = &now
 		sess.Status.Phase = platformv1alpha1.PhaseDraining
-		r.event(sess, corev1.EventTypeNormal, "DrainStarted", "Session deleted, draining cloud-backed resources")
 		if err := r.Status().Update(ctx, sess); err != nil {
 			return ctrl.Result{}, err
 		}
+		// Only after the write succeeded: a failed write means a retry, and the
+		// retry must not record the event a second time.
+		r.event(sess, corev1.EventTypeNormal, "DrainStarted", "Session deleted, draining cloud-backed resources")
 	}
+	prevPhase := sess.Status.Phase
 
 	// 2. Stop GitOps first, or Argo CD re-creates what we delete.
 	gitops, err := r.pauseGitOps(ctx)
@@ -159,18 +162,21 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 		left.Namespaces, left.LoadBalancers, left.Volumes, left.NodeClaims)
 
 	drained := metav1.Condition{Type: platformv1alpha1.ConditionDrained, ObservedGeneration: sess.Generation}
+	var evType, evReason, evNote string // recorded below, after the status write
 	switch {
 	case left == (platformv1alpha1.DrainProgress{}):
 		sess.Status.Phase = platformv1alpha1.PhaseDrained
 		drained.Status, drained.Reason, drained.Message = metav1.ConditionTrue, "AllReleased", "every cloud-backed object is gone"
-		r.event(sess, corev1.EventTypeNormal, "Drained", "Drain finished in %s", elapsed.Round(time.Second))
+		evType, evReason = corev1.EventTypeNormal, "Drained"
+		evNote = "Drain finished in " + elapsed.Round(time.Second).String()
 
 	case elapsed >= timeout:
 		// Give up, but loudly. Releasing the finalizer lets the teardown continue;
 		// the out-of-cluster tag sweep then catches anything that leaked.
 		sess.Status.Phase = platformv1alpha1.PhaseDrainTimedOut
 		drained.Status, drained.Reason, drained.Message = metav1.ConditionFalse, "Timeout", "gave up, still present: "+summary
-		r.event(sess, corev1.EventTypeWarning, "DrainTimedOut", "Gave up after %s, still present: %s", timeout, summary)
+		evType, evReason = corev1.EventTypeWarning, "DrainTimedOut"
+		evNote = "Gave up after " + timeout.String() + ", still present: " + summary
 		log.Info("drain timed out, releasing finalizer", "remaining", summary)
 
 	default:
@@ -188,6 +194,11 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 	meta.SetStatusCondition(&sess.Status.Conditions, drained)
 	if err := r.Status().Update(ctx, sess); err != nil {
 		return ctrl.Result{}, err
+	}
+	// Record the event once per transition: if removing the finalizer fails
+	// below, the retry sees prevPhase == Drained and stays quiet.
+	if prevPhase != sess.Status.Phase {
+		r.event(sess, evType, evReason, "%s", evNote)
 	}
 	controllerutil.RemoveFinalizer(sess, teardownFinalizer)
 	return ctrl.Result{}, r.Update(ctx, sess)

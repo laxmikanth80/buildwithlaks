@@ -1,0 +1,19 @@
+# Session used for drain tests on kind.
+# protectedNamespaces REPLACES the default list (no merge), so the defaults are
+# repeated here plus kind's own storage namespace.
+apiVersion: platform.buildwithlaks.com/v1alpha1
+kind: Session
+metadata:
+  name: adp-eks
+spec:
+  keepUntil: "2026-12-15T23:00:00Z"
+  drainTimeout: 15m
+  protectedNamespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+    - default
+    - karpenter
+    - argocd
+    - session-operator-system
+    - local-path-storage # kind only: the local-path PV provisioner lives here
