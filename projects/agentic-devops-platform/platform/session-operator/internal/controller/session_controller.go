@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -73,6 +74,9 @@ type SessionReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder recorder.EventRecorder
+	// Clock is nil in production (real time). Tests inject a fake clock so they
+	// can jump past drainTimeout without waiting.
+	Clock clock.PassiveClock
 }
 
 // +kubebuilder:rbac:groups=platform.buildwithlaks.com,resources=sessions,verbs=get;list;watch;create;update;patch;delete
@@ -130,7 +134,7 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 
 	// 1. Start the clock once. Stored in status, so an operator restart keeps it.
 	if sess.Status.DrainStartedAt == nil {
-		now := metav1.Now()
+		now := metav1.NewTime(r.now())
 		sess.Status.DrainStartedAt = &now
 		sess.Status.Phase = platformv1alpha1.PhaseDraining
 		if err := r.Status().Update(ctx, sess); err != nil {
@@ -165,7 +169,7 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 	if sess.Spec.DrainTimeout != nil {
 		timeout = sess.Spec.DrainTimeout.Duration
 	}
-	elapsed := time.Since(sess.Status.DrainStartedAt.Time)
+	elapsed := r.now().Sub(sess.Status.DrainStartedAt.Time)
 	summary := fmt.Sprintf("namespaces=%d loadBalancers=%d volumes=%d nodeClaims=%d",
 		left.Namespaces, left.LoadBalancers, left.Volumes, left.NodeClaims)
 
@@ -408,4 +412,12 @@ func (r *SessionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&platformv1alpha1.Session{}).
 		Named("session").
 		Complete(r)
+}
+
+// now returns the current time from the injected clock, or real time.
+func (r *SessionReconciler) now() time.Time {
+	if r.Clock == nil {
+		return time.Now()
+	}
+	return r.Clock.Now()
 }

@@ -1,0 +1,61 @@
+name: session-operator
+
+# GitHub only reads workflows from the repo root .github/, so the kubebuilder
+# scaffold's own workflows never ran. This one runs only when the operator changes.
+on:
+  pull_request:
+    paths:
+      - projects/agentic-devops-platform/platform/session-operator/**
+      - .github/workflows/session-operator.yml
+  push:
+    branches: [main]
+    paths:
+      - projects/agentic-devops-platform/platform/session-operator/**
+      - .github/workflows/session-operator.yml
+
+permissions: {}
+
+concurrency:
+  group: session-operator-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: projects/agentic-devops-platform/platform/session-operator
+
+jobs:
+  verify:
+    name: lint, generated files, envtest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: projects/agentic-devops-platform/platform/session-operator/go.mod
+          cache-dependency-path: projects/agentic-devops-platform/platform/session-operator/go.sum
+
+      # Fails if someone edited the types/markers but forgot `make manifests generate`,
+      # or forgot `go mod tidy`: the committed files must match what the tools produce.
+      - name: Generated files are up to date
+        run: |
+          go mod tidy
+          make manifests generate fmt
+          git diff --exit-code -- . || {
+            echo "::error::Run 'go mod tidy && make manifests generate fmt' and commit the result"
+            exit 1
+          }
+
+      - name: Lint
+        run: |
+          make lint-config
+          make lint
+
+      - name: Unit tests (envtest)
+        run: make test
