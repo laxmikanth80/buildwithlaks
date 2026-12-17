@@ -68,6 +68,11 @@ type SessionSpec struct {
 	// +listType=set
 	// +optional
 	ProtectedNamespaces []string `json:"protectedNamespaces,omitempty"`
+
+	// dryRun reports what a drain would delete and leaves everything in place.
+	// +kubebuilder:default=false
+	// +optional
+	DryRun bool `json:"dryRun,omitempty"`
 }
 
 // DrainProgress counts what is still waiting for its controller to clean up AWS.

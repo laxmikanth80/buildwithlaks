@@ -78,6 +78,11 @@ spec:
                 x-kubernetes-validations:
                 - message: drainTimeout must be between 1m and 1h
                   rule: duration(self) >= duration('1m') && duration(self) <= duration('1h')
+              dryRun:
+                default: false
+                description: dryRun reports what a drain would delete and leaves everything
+                  in place.
+                type: boolean
               keepUntil:
                 description: |-
                   keepUntil asks the cost guardian to keep the session running until this time.

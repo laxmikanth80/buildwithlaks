@@ -56,6 +56,9 @@ const (
 	argoNamespace  = "argocd"
 	argoController = "argocd-application-controller"
 	ebsCSIDriver   = "ebs.csi.aws.com"
+
+	// reasonDryRun is the condition and event reason used when spec.dryRun is true.
+	reasonDryRun = "DryRun"
 )
 
 // Karpenter types are not imported as Go structs: we talk to them as
@@ -123,6 +126,7 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 	if !controllerutil.ContainsFinalizer(sess, teardownFinalizer) {
 		return ctrl.Result{}, nil
 	}
+	dryRun := sess.Spec.DryRun
 
 	// 1. Start the clock once. Stored in status, so an operator restart keeps it.
 	if sess.Status.DrainStartedAt == nil {
@@ -134,12 +138,16 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 		}
 		// Only after the write succeeded: a failed write means a retry, and the
 		// retry must not record the event a second time.
-		r.event(sess, corev1.EventTypeNormal, "DrainStarted", "Session deleted, draining cloud-backed resources")
+		if dryRun {
+			r.event(sess, corev1.EventTypeNormal, "DrainStarted", "Session deleted in dry-run mode, nothing will be deleted")
+		} else {
+			r.event(sess, corev1.EventTypeNormal, "DrainStarted", "Session deleted, draining cloud-backed resources")
+		}
 	}
 	prevPhase := sess.Status.Phase
 
 	// 2. Stop GitOps first, or Argo CD re-creates what we delete.
-	gitops, err := r.pauseGitOps(ctx)
+	gitops, err := r.pauseGitOps(ctx, dryRun)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("pausing gitops: %w", err)
 	}
@@ -147,7 +155,7 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 	meta.SetStatusCondition(&sess.Status.Conditions, gitops)
 
 	// 3. Delete (idempotent) and count what is still there.
-	left, err := r.drain(ctx, sess.Spec.ProtectedNamespaces)
+	left, err := r.drain(ctx, sess.Spec.ProtectedNamespaces, dryRun)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("draining: %w", err)
 	}
@@ -160,6 +168,40 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 	elapsed := time.Since(sess.Status.DrainStartedAt.Time)
 	summary := fmt.Sprintf("namespaces=%d loadBalancers=%d volumes=%d nodeClaims=%d",
 		left.Namespaces, left.LoadBalancers, left.Volumes, left.NodeClaims)
+
+	// Dry run reports what a real drain would delete, changes nothing, and lets the
+	// Session go. Design choice: release the finalizer straight away instead of
+	// waiting for drainTimeout. A dry run deletes nothing, so the remaining counts
+	// can never fall to zero; waiting would only delay deletion by the full
+	// timeout and end with a misleading DrainTimedOut warning. The DryRun event is
+	// the durable output, since the Session itself is gone as soon as the
+	// finalizer is removed.
+	if dryRun {
+		// Read before we overwrite it: if a previous attempt already recorded the
+		// dry run (and only the finalizer removal failed), do not emit it again.
+		prev := meta.FindStatusCondition(sess.Status.Conditions, platformv1alpha1.ConditionDrained)
+		alreadyReported := prev != nil && prev.Reason == reasonDryRun
+
+		drained := metav1.Condition{
+			Type:               platformv1alpha1.ConditionDrained,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonDryRun,
+			Message:            "dry run: nothing deleted; would have drained: " + summary,
+			ObservedGeneration: sess.Generation,
+		}
+		meta.SetStatusCondition(&sess.Status.Conditions, drained)
+		if err := r.Status().Update(ctx, sess); err != nil {
+			// A queued reconcile can read a stale cached Session just after the
+			// finalizer removal deleted it; NotFound means there is nothing to do.
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if !alreadyReported {
+			r.event(sess, corev1.EventTypeNormal, reasonDryRun, "Nothing deleted; would have drained: %s", summary)
+		}
+		log.Info("Releasing finalizer after dry run", "wouldDrain", summary)
+		controllerutil.RemoveFinalizer(sess, teardownFinalizer)
+		return ctrl.Result{}, client.IgnoreNotFound(r.Update(ctx, sess))
+	}
 
 	drained := metav1.Condition{Type: platformv1alpha1.ConditionDrained, ObservedGeneration: sess.Generation}
 	var evType, evReason, evNote string // recorded below, after the status write
@@ -206,7 +248,8 @@ func (r *SessionReconciler) reconcileDelete(ctx context.Context, sess *platformv
 
 // pauseGitOps scales the Argo CD application controller to 0.
 // No Argo CD installed is fine: then there is nothing to pause.
-func (r *SessionReconciler) pauseGitOps(ctx context.Context) (metav1.Condition, error) {
+// In dry run it only reports what it would do: scaling to 0 is a mutation too.
+func (r *SessionReconciler) pauseGitOps(ctx context.Context, dryRun bool) (metav1.Condition, error) {
 	cond := metav1.Condition{Type: platformv1alpha1.ConditionGitOpsPaused, Status: metav1.ConditionTrue}
 
 	var sts appsv1.StatefulSet
@@ -217,6 +260,11 @@ func (r *SessionReconciler) pauseGitOps(ctx context.Context) (metav1.Condition, 
 	}
 	if err != nil {
 		return cond, err
+	}
+	if dryRun {
+		cond.Status = metav1.ConditionFalse
+		cond.Reason, cond.Message = reasonDryRun, "dry run: would scale "+argoController+" to 0"
+		return cond, nil
 	}
 
 	if ptr.Deref(sts.Spec.Replicas, 1) != 0 {
@@ -232,7 +280,7 @@ func (r *SessionReconciler) pauseGitOps(ctx context.Context) (metav1.Condition, 
 
 // drain deletes everything that owns an AWS resource and counts what still exists.
 // Calling it again is safe: objects already being deleted are only counted.
-func (r *SessionReconciler) drain(ctx context.Context, protected []string) (platformv1alpha1.DrainProgress, error) {
+func (r *SessionReconciler) drain(ctx context.Context, protected []string, dryRun bool) (platformv1alpha1.DrainProgress, error) {
 	var p platformv1alpha1.DrainProgress
 
 	// Load balancers: LoadBalancer Services (NLBs) in every namespace, protected ones too.
@@ -245,7 +293,7 @@ func (r *SessionReconciler) drain(ctx context.Context, protected []string) (plat
 			continue
 		}
 		p.LoadBalancers++
-		if err := r.deleteOnce(ctx, &svcs.Items[i]); err != nil {
+		if err := r.deleteOnce(ctx, &svcs.Items[i], dryRun); err != nil {
 			return p, err
 		}
 	}
@@ -257,7 +305,7 @@ func (r *SessionReconciler) drain(ctx context.Context, protected []string) (plat
 	}
 	for i := range ings.Items {
 		p.LoadBalancers++
-		if err := r.deleteOnce(ctx, &ings.Items[i]); err != nil {
+		if err := r.deleteOnce(ctx, &ings.Items[i], dryRun); err != nil {
 			return p, err
 		}
 	}
@@ -272,13 +320,13 @@ func (r *SessionReconciler) drain(ctx context.Context, protected []string) (plat
 			continue
 		}
 		p.Namespaces++
-		if err := r.deleteOnce(ctx, &nss.Items[i]); err != nil {
+		if err := r.deleteOnce(ctx, &nss.Items[i], dryRun); err != nil {
 			return p, err
 		}
 	}
 
 	// Karpenter: delete NodePools, then wait for their NodeClaims (EC2 instances) to go.
-	claims, err := r.drainKarpenter(ctx)
+	claims, err := r.drainKarpenter(ctx, dryRun)
 	if err != nil {
 		return p, err
 	}
@@ -306,7 +354,7 @@ func (r *SessionReconciler) drain(ctx context.Context, protected []string) (plat
 }
 
 // drainKarpenter returns how many NodeClaims are left. Without Karpenter it returns 0.
-func (r *SessionReconciler) drainKarpenter(ctx context.Context) (int32, error) {
+func (r *SessionReconciler) drainKarpenter(ctx context.Context, dryRun bool) (int32, error) {
 	pools := &unstructured.UnstructuredList{}
 	pools.SetGroupVersionKind(nodePoolListGVK)
 	if err := r.List(ctx, pools); err != nil {
@@ -316,7 +364,7 @@ func (r *SessionReconciler) drainKarpenter(ctx context.Context) (int32, error) {
 		return 0, err
 	}
 	for i := range pools.Items {
-		if err := r.deleteOnce(ctx, &pools.Items[i]); err != nil {
+		if err := r.deleteOnce(ctx, &pools.Items[i], dryRun); err != nil {
 			return 0, err
 		}
 	}
@@ -334,7 +382,11 @@ func (r *SessionReconciler) drainKarpenter(ctx context.Context) (int32, error) {
 }
 
 // deleteOnce deletes obj unless it is already being deleted. NotFound is success.
-func (r *SessionReconciler) deleteOnce(ctx context.Context, obj client.Object) error {
+// In dry run it deletes nothing.
+func (r *SessionReconciler) deleteOnce(ctx context.Context, obj client.Object, dryRun bool) error {
+	if dryRun {
+		return nil
+	}
 	if !obj.GetDeletionTimestamp().IsZero() {
 		return nil
 	}
