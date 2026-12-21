@@ -59,3 +59,81 @@ jobs:
 
       - name: Unit tests (envtest)
         run: make test
+
+  image:
+    name: image (build; push on main)
+    needs: verify
+    # Native arm64: same CPU as the t4g/Graviton nodes, no QEMU emulation. Free on public repos.
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      # OIDC token for AWS. Harmless on PRs: the role only trusts refs/heads/main (lock 2).
+      id-token: write
+    env:
+      # Lock 1: one switch. Only a push to main ever touches AWS.
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      REPOSITORY: adp/session-operator
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: AWS credentials (OIDC, no stored keys)
+        if: env.PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true # the registry URL contains it; this repo is public
+
+      - name: Log in to ECR
+        id: ecr
+        if: env.PUSH == 'true'
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      # Tags are IMMUTABLE: pushing the same tag twice fails. A re-run of the same
+      # commit must skip, not fail.
+      - name: Already pushed?
+        id: exists
+        if: env.PUSH == 'true'
+        env:
+          TAG: ${{ github.sha }}
+        run: |
+          if aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "::notice::$REPOSITORY:$TAG is already in ECR, skipping build and push"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Buildx
+        if: steps.exists.outputs.found != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # No build cache on purpose: a cache shared with PR runs could poison a published image.
+      - name: Build (and push on main)
+        id: build
+        if: steps.exists.outputs.found != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: projects/agentic-devops-platform/platform/session-operator
+          platforms: linux/arm64
+          push: ${{ env.PUSH == 'true' }}
+          # On PRs there is no registry login, so the name is only a local label.
+          tags: ${{ steps.ecr.outputs.registry || 'local' }}/${{ env.REPOSITORY }}:${{ github.sha }}
+          provenance: mode=max # signed record: which commit + workflow built it
+          sbom: true           # list of every package inside the image
+
+      - name: Summary
+        if: steps.build.outcome == 'success'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ github.sha }}
+        run: |
+          {
+            echo "### session-operator image"
+            echo "- tag: \`$REPOSITORY:$TAG\`"
+            echo "- digest: \`$DIGEST\`"
+            echo "- pushed: $PUSH"
+          } >> "$GITHUB_STEP_SUMMARY"
