@@ -302,6 +302,67 @@ Flow: **branch → PR → plan comment → review → merge → infra-apply wait
 - A required check must run on **every** PR: no `paths:` filter on `infra-plan`, or README-only PRs would wait forever.
 - `TG_NO_COLOR=true` (done in CI-6) removes colour codes from the logs.
 
+### 2026-12-21: M1 step 5a-2 done ✅ (session-operator image → ECR)
+**Goal:** run the session-operator (5a-1) *inside* EKS. A Pod can only run an image the cluster can pull, and the nodes are Graviton, so we need: a registry (ECR), automated arm64 builds (GitHub Actions), and push permission without AWS keys (OIDC).
+
+```
+merge to main (buildwithlaks) ─► session-operator.yml
+   verify job (lint, generated files, envtest)
+   └► image job: OIDC token ─► STS ─► role adp-image-push ─► ECR login
+                 ─► build linux/arm64 ─► push adp/session-operator:<git sha> (+ SBOM, provenance)
+PR: image job builds only. No AWS credentials, no push.
+```
+
+**A. Infra (`buildwithlaks-infra` PR #19, merged and applied by infra CI)**
+- Module `projects/agentic-devops-platform/modules/ecr`, unit `live/core/ecr` (persistent, ~$0.05/month).
+  - Why `live/`, not `session/`: the image must exist **before** a session cluster starts; a per-session registry = rebuild everything at every session start.
+- `aws_ecr_repository` with `for_each = toset(var.repositories)`. Today one repo, `adp/session-operator`; later Pulse/OpsPilot = one more name in the unit's `repositories` list. Keyed by name, so adding a repo never shifts or recreates the others.
+  - Name: `adp` = project prefix (same as `adp-eks`, `adp-eks-secrets`, `adp-image-push`); the `/` is a namespace (ECR has no folders) that groups repos in the console and allows `repository/adp/*` in IAM. One repo = one image name; versions are **tags** inside it.
+  - `image_tag_mutability = IMMUTABLE`: a tag can never point to a different image. Tag = git SHA → reproducible deploys, rollback = previous SHA, `latest` never used.
+  - `scan_on_push = true` (free basic CVE scan). `encryption_type = KMS` with the AWS-managed `aws/ecr` key: no monthly key fee, Checkov CKV_AWS_136 passes; the `adp-eks-secrets` key stays dedicated to etcd.
+  - No `force_delete`: destroy refuses while images exist (safety net for a persistent repo).
+- **Lifecycle policy:** rule 1 = untagged images expire after 1 day; rule 2 = keep the newest 15 (`keep_last_images`, validation ≥ 3 so there's always a rollback). ECR rule: the `tagStatus = "any"` rule must have the **highest** `rulePriority`.
+  - Images referenced by an image index (arm64 image + attestation manifests are untagged) can't be expired while the index exists, so rule 1 doesn't break them ([AWS docs](https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html)).
+- **Push role `adp-image-push`** (same pattern as `portfolio-site-deploy`):
+  - Trust: GitHub OIDC provider (looked up with `data`), `aud = sts.amazonaws.com`, `sub = repo:laxmikanth80@40916813/buildwithlaks@1483691063:ref:refs/heads/main` (immutable subject, StringEquals). Max session 1 h.
+  - Permissions: `ecr:GetAuthorizationToken` on `*` (AWS has no resource-level control for it); `BatchCheckLayerAvailability`, `InitiateLayerUpload`, `UploadLayerPart`, `CompleteLayerUpload`, `PutImage`, `BatchGetImage`, `GetDownloadUrlForLayer`, `DescribeImages` on the **exact repo ARNs** (from `aws_ecr_repository.this`, so new repos are included automatically). No delete: the lifecycle policy does that.
+- Outputs (maps keyed by repo name, never lists): `repository_urls`, `repository_arns`, `push_role_arn`.
+- Checks: Checkov 29/29, plan +4 (repo, lifecycle policy, role, role policy). AI review 🟢 low but shallow (4 generic "verify this" notes): Nova Micro didn't analyse the `*` or the trust; another data point for a stronger model later.
+
+**B. GitHub secret** `AWS_ECR_PUSH_ROLE_ARN` (repo-level, app repo), piped so it never shows on screen or in shell history:
+`aws iam get-role --role-name adp-image-push --query Role.Arn --output text | gh secret set AWS_ECR_PUSH_ROLE_ARN --repo laxmikanth80/buildwithlaks`
+
+**C. App repo (`buildwithlaks`)**
+- `Dockerfile`: `go build -trimpath -ldflags="-s -w"` (dropped `-a`). `-trimpath` = no build-machine paths (reproducible), `-s -w` = no symbol table/DWARF → ~110 MB → ~73 MB uncompressed; **16 MB compressed in ECR**. Already good: multi-stage, `distroless/static:nonroot`, `USER 65532`, `.dockerignore` allow-list.
+- `.github/workflows/session-operator.yml`, new `image` job:
+  - `needs: verify`, `runs-on: ubuntu-24.04-arm` (native arm64, free for public repos, no QEMU).
+  - `permissions: contents: read, id-token: write` on this job only.
+  - `env.PUSH = github.event_name == 'push' && github.ref == 'refs/heads/main'` = **lock 1** (AWS steps skipped on PRs). **Lock 2** = the role trusts only `refs/heads/main`, so even a PR that edits the workflow can't push.
+  - Steps: checkout → `configure-aws-credentials` (`mask-aws-account-id`) → `amazon-ecr-login` → "Already pushed?" (`describe-images` for the tag: immutable tags reject a 2nd push, so re-runs skip instead of failing) → `setup-buildx` → `build-push-action` (`platforms: linux/arm64`, `provenance: mode=max`, `sbom: true`) → summary with tag + digest.
+  - Tag line: `tags: ${{ steps.ecr.outputs.registry || 'local' }}/${{ env.REPOSITORY }}:${{ github.sha }}` = registry (output of the ECR login step) / repo / commit SHA. On a push `github.sha` = the pushed commit (the squash-merge commit); on a PR it's GitHub's temporary test-merge commit, labelled `local/...` and never pushed.
+  - **No build cache** (`type=gha`) on purpose: a cache shared with PR runs could poison a published image (zizmor rule). Go build is ~1 min.
+  - All actions pinned by SHA. actionlint clean, zizmor: no findings.
+- Result: image index tagged `495a582dd0c2914e7a92c55ad5258585cd487472` (= `git rev-parse HEAD` after the merge). `describe-images` shows 3 entries: the **index** (tagged, what we deploy), the arm64 **image** manifest (untagged, 16 MB), and the SBOM/provenance **attestation** (untagged, 0.8 MB). The console shows them as one "Image index".
+
+**Gotchas / lessons**
+- Lock files: commit `.terraform.lock.hcl` in **live units** only, never in `modules/` (delete it after a local `terraform init` there).
+- After deleting a module's lock file, `terraform validate` says "Missing required provider": just re-run `init`. Validate first, then delete.
+- A GitHub `environment:` on the image job would change the token `sub` to `…:environment:<name>` → `Not authorized to perform sts:AssumeRoleWithWebIdentity`. This role trusts the branch, not an environment (unlike `infra-ci-apply`).
+- `${{ }}` values go through `env:`, never straight into `run:` (script injection).
+- `describe-images` `imageSizeInBytes` is bytes (my first table mislabelled it "MB").
+- Console sign-in: the IAM Identity Center access portal (user `laks` + Duo MFA → AdministratorAccess), never the root email.
+
+**Verify any time**
+```bash
+aws ecr describe-images --repository-name adp/session-operator \
+  --query 'imageDetails[].{tags:imageTags,type:imageManifestMediaType,pushed:imagePushedAt,bytes:imageSizeInBytes}' --output table
+aws ecr get-lifecycle-policy --repository-name adp/session-operator --query lifecyclePolicyText --output text | jq '.rules[] | {rulePriority, description}'
+aws iam get-role --role-name adp-image-push --query 'Role.AssumeRolePolicyDocument.Statement[0].Condition'
+gh run list --workflow session-operator.yml -L 3
+```
+
+**Later:** bump `actions/checkout` v6.0.2 → v7 in both jobs (one small PR); consider pinning the base images by digest. **Next: 5a-3**, install the operator in EKS at session start, deploying `adp/session-operator@sha256:<digest>`.
+
 ---
 
 ## 4. Done ✅ (2026-12-09): repo + https://buildwithlaks.com
@@ -386,6 +447,12 @@ aws route53 list-hosted-zones
 terraform init / plan / apply / destroy
 cd projects/portfolio/live/prod/site && terragrunt plan / apply   # Terragrunt runs Terraform for you
 tfenv list / tfenv install latest / tfenv use <ver>
+
+# ECR images (5a-2)
+aws ecr describe-images --repository-name adp/session-operator --output table
+aws ecr describe-image-scan-findings --repository-name adp/session-operator --image-id imageTag=<sha>
+gh secret list --repo laxmikanth80/buildwithlaks                 # names only, never values
+gh run watch <run-id>                                             # follow a workflow run live
 ```
 
 **Terraform vs Terragrunt:** modules are the recipes (how to build); Terragrunt is the kitchen manager (which recipe, in which account, with which inputs, and where the state is filed).
