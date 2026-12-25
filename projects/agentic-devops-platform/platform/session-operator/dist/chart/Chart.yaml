@@ -1,0 +1,16 @@
+apiVersion: v2
+name: session-operator
+description: Drains AWS-owning Kubernetes objects before an EKS session is destroyed (Session CRD + finalizer)
+sources:
+  - https://github.com/laxmikanth80/buildwithlaks/tree/main/projects/agentic-devops-platform/platform/session-operator
+type: application
+
+version: 0.1.0
+appVersion: "0.1.0"
+
+keywords:
+  - kubernetes
+  - operator
+
+annotations:
+  kubebuilder.io/generated-by: kubebuilder

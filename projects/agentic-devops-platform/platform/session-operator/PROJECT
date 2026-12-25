@@ -6,6 +6,10 @@ cliVersion: 4.16.0
 domain: buildwithlaks.com
 layout:
 - go.kubebuilder.io/v4
+plugins:
+  helm.kubebuilder.io/v2-alpha:
+    manifests: dist/install.yaml
+    output: dist
 projectName: session-operator
 repo: github.com/laxmikanth80/buildwithlaks/projects/agentic-devops-platform/platform/session-operator
 resources:
