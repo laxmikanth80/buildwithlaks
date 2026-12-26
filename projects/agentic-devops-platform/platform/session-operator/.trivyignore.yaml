@@ -1,0 +1,10 @@
+# Accepted Trivy findings for the session-operator chart. Every entry needs a reason.
+# Scope each one to a path so the same finding anywhere else still fails CI.
+misconfigurations:
+  - id: KSV-0056
+    paths:
+      - templates/rbac/manager-role.yaml
+    statement: >-
+      By design. The operator deletes Ingresses and LoadBalancer Services before
+      an EKS session is destroyed, so AWS releases the ALBs/NLBs instead of
+      leaking them. Without delete on these resources the operator cannot work.

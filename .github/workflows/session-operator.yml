@@ -17,7 +17,9 @@ permissions: {}
 
 concurrency:
   group: session-operator-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs only. On main, a cancelled run could skip publishing a
+  # chart version for good: the next run publishes its own version, never the old one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -136,4 +138,141 @@ jobs:
             echo "- tag: \`$REPOSITORY:$TAG\`"
             echo "- digest: \`$DIGEST\`"
             echo "- pushed: $PUSH"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  chart:
+    name: chart (lint, scan, package; push on main)
+    needs: verify
+    # A chart is plain text: any CPU will do.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Same OIDC role as the image job (it can push to adp/charts/session-operator too).
+      id-token: write
+    env:
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      CHART_DIR: dist/chart
+      # helm push appends the chart name: adp/charts + session-operator.
+      CHART_PARENT: adp/charts
+      # Trivy as a pinned binary + checksum, not trivy-action (its tags were hijacked in 2026).
+      TRIVY_VERSION: 0.77.0
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+
+      # Git is the source of truth: name and version come from Chart.yaml, never a flag.
+      - name: Read chart name and version
+        id: meta
+        run: |
+          name="$(yq '.name' "$CHART_DIR/Chart.yaml")"
+          version="$(yq '.version' "$CHART_DIR/Chart.yaml")"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::chart $name $version"
+
+      - name: Lint
+        run: helm lint --strict "$CHART_DIR"
+
+      # Render it the way Terraform will install it: image pinned by digest, no tag appended.
+      - name: Render with a digest-pinned image
+        run: |
+          ref="example.invalid/adp/session-operator@sha256:$(printf '%064d' 0)"
+          helm template t "$CHART_DIR" -n session-operator-system \
+            --set manager.image.repository="$ref" \
+            > "$RUNNER_TEMP/rendered.yaml"
+          # The template writes:  image: "<ref>"   (in quotes). -F = plain text, not a regex.
+          # The closing quote right after the digest proves no ":tag" was appended.
+          grep -qF "image: \"$ref\"" "$RUNNER_TEMP/rendered.yaml" || {
+            echo "::error::Rendered image is not the digest-pinned reference (was a tag appended?)"
+            exit 1
+          }
+
+      - name: Install Trivy (pinned version + sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo trivy.tgz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  trivy.tgz" | sha256sum --check --strict
+          mkdir -p bin && tar -xzf trivy.tgz -C bin trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Scan chart (trivy config)
+        run: trivy config --severity HIGH,CRITICAL --exit-code 1 --ignorefile .trivyignore.yaml "$CHART_DIR"
+
+      - name: Package
+        id: package
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          helm package "$CHART_DIR" --destination "$RUNNER_TEMP/chart"
+          file="$RUNNER_TEMP/chart/$NAME-$VERSION.tgz"
+          test -f "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - name: AWS credentials (OIDC, no stored keys)
+        if: env.PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+
+      # Chart versions are IMMUTABLE tags. Same version already there = nothing to publish.
+      # A warning, not a silent pass: if templates changed without a version bump,
+      # the change is NOT in ECR. (3-2e will block that at PR time.)
+      - name: Already pushed?
+        id: exists
+        if: env.PUSH == 'true'
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if aws ecr describe-images --repository-name "$CHART_PARENT/$NAME" --image-ids imageTag="$VERSION" >/dev/null 2>&1; then
+            echo "::warning::$CHART_PARENT/$NAME:$VERSION is already in ECR, not published. Changed the chart? Bump 'version' in Chart.yaml."
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push to ECR
+        id: push
+        if: env.PUSH == 'true' && steps.exists.outputs.found == 'false'
+        env:
+          FILE: ${{ steps.package.outputs.file }}
+          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -o pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::$account"
+          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
+          aws ecr get-login-password | helm registry login --username AWS --password-stdin "$registry"
+          helm push "$FILE" "oci://$registry/$CHART_PARENT"
+          helm registry logout "$registry"
+          digest="$(aws ecr describe-images --repository-name "$CHART_PARENT/$NAME" \
+            --image-ids imageTag="$VERSION" --query 'imageDetails[0].imageDigest' --output text)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        if: steps.package.outcome == 'success'
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          FOUND: ${{ steps.exists.outputs.found }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### $NAME chart"
+            echo "- ref: \`oci://<registry>/$CHART_PARENT/$NAME:$VERSION\`"
+            echo "- digest: \`${DIGEST:-n/a}\`"
+            echo "- pushed: $([ -n "$DIGEST" ] && echo true || echo "false (PUSH=$PUSH, already in ECR=${FOUND:-n/a})")"
           } >> "$GITHUB_STEP_SUMMARY"
