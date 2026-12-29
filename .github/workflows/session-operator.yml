@@ -1,17 +1,13 @@
 name: session-operator
 
 # GitHub only reads workflows from the repo root .github/, so the kubebuilder
-# scaffold's own workflows never ran. This one runs only when the operator changes.
+# scaffold's own workflows never ran.
+# Runs on EVERY PR and push to main (no paths: filter), so the required "gate" check
+# always reports. The "changes" job decides whether the operator jobs actually run.
 on:
   pull_request:
-    paths:
-      - projects/agentic-devops-platform/platform/session-operator/**
-      - .github/workflows/session-operator.yml
   push:
     branches: [main]
-    paths:
-      - projects/agentic-devops-platform/platform/session-operator/**
-      - .github/workflows/session-operator.yml
 
 permissions: {}
 
@@ -26,8 +22,51 @@ defaults:
     working-directory: projects/agentic-devops-platform/platform/session-operator
 
 jobs:
+  changes:
+    name: what changed?
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      operator: ${{ steps.diff.outputs.operator }}
+    steps:
+      - name: Clone the code (full history, to diff against the base)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # PR: base = tip of main the PR targets. Push: base = main before this merge.
+      # If the base can't be found, run everything: when in doubt, test.
+      - name: Did the operator or this workflow change?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then base="$PR_BASE"; else base="$PUSH_BEFORE"; fi
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::notice::base '$base' not found, running all operator jobs"
+            echo "operator=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "$base" HEAD)"
+          echo "Changed files vs $base:"
+          echo "$changed"
+          if grep -qE '^(projects/agentic-devops-platform/platform/session-operator/|\.github/workflows/session-operator\.yml$)' <<< "$changed"; then
+            echo "operator=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "operator=false" >> "$GITHUB_OUTPUT"
+          fi
+
   verify:
     name: lint, generated files, envtest
+    needs: changes
+    if: needs.changes.outputs.operator == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -162,6 +201,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          fetch-depth: 0 # the version-bump check reads Chart.yaml from the base commit
 
       - name: Set up Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
@@ -177,6 +217,40 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "::notice::chart $name $version"
+
+      # PR only. ECR versions are immutable: if dist/chart changed but the version didn't,
+      # main could never publish the change (it would only print "already in ECR").
+      - name: Chart changed, so version bumped?
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          NEW: ${{ steps.meta.outputs.version }}
+        run: |
+          if git diff --quiet "$BASE" HEAD -- "$CHART_DIR"; then
+            echo "$CHART_DIR unchanged: no version bump needed"
+            exit 0
+          fi
+          echo "Changed chart files:"
+          git diff --name-only "$BASE" HEAD -- "$CHART_DIR"
+
+          # Plain X.Y.Z on main: no pre-releases (sort -V doesn't order them like SemVer).
+          if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=$CHART_DIR/Chart.yaml::version '$NEW' must be X.Y.Z"
+            exit 1
+          fi
+
+          if ! git cat-file -e "$BASE:./$CHART_DIR/Chart.yaml" 2>/dev/null; then
+            echo "New chart (no Chart.yaml on main): $NEW is the first version"
+            exit 0
+          fi
+          old="$(git show "$BASE:./$CHART_DIR/Chart.yaml" | yq '.version')"
+
+          highest="$(printf '%s\n' "$old" "$NEW" | sort -V | tail -n1)"
+          if [ "$NEW" = "$old" ] || [ "$highest" != "$NEW" ]; then
+            echo "::error file=$CHART_DIR/Chart.yaml::chart changed but version is $NEW (main has $old). Bump 'version' in Chart.yaml, e.g. patch +1 for template fixes."
+            exit 1
+          fi
+          echo "version bump OK: $old -> $NEW"
 
       - name: Lint
         run: helm lint --strict "$CHART_DIR"
@@ -276,3 +350,35 @@ jobs:
             echo "- digest: \`${DIGEST:-n/a}\`"
             echo "- pushed: $([ -n "$DIGEST" ] && echo true || echo "false (PUSH=$PUSH, already in ECR=${FOUND:-n/a})")"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The ONLY required check in the protect-main ruleset. Always runs and always reports.
+  # Add every new job of this workflow to needs: below (same PR, so it gets reviewed).
+  gate:
+    name: gate
+    if: always()
+    needs: [changes, verify, image, chart]
+    runs-on: ubuntu-latest
+    permissions: {}
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: All jobs passed (or were skipped because nothing changed)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          OPERATOR: ${{ needs.changes.outputs.operator }}
+        run: |
+          echo "operator changed: ${OPERATOR:-unknown}"
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # Operator changed -> every job must be success (a skip means something upstream broke).
+          # Nothing changed  -> success or skipped are both fine. failure/cancelled are never fine.
+          if [ "$OPERATOR" = "true" ]; then
+            bad="$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success") | .key')"
+          else
+            bad="$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key')"
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::not OK: $(tr '\n' ' ' <<< "$bad")"
+            exit 1
+          fi
+          echo "gate OK"
