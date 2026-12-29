@@ -420,6 +420,59 @@ gh run list --workflow session-operator.yml --branch main -L 3
 
 **Next (5a-3 part 2):** 3-2e "chart changed → version bumped?" PR check + always-run gate job + required checks in `protect-main`; 3-3 `modules/session-bootstrap` + `session/bootstrap` unit; 3-4 shrink `session-down.sh` to the leak sweep; 3-5 first real session (~$0.40).
 
+### 2026-12-29: M1 step 5a-3e done ✅ (CI that blocks: required `gate`, change detection, chart version-bump check)
+**Problem:** CI only *reported*. A red PR could still be merged (no required checks), and a chart change without a version bump would merge fine and then never reach ECR (main only prints "already in ECR"). Making checks required has its own trap: a required check from a workflow with a `paths:` filter never reports on a docs-only PR, so the PR waits forever ("Expected — Waiting for status to be reported").
+
+```
+docs-only PR:      changes(operator=false) ─► verify⏭ image⏭ chart⏭ ─► gate ✅  (≈10 s)
+operator PR, ok:   changes(true) ─► verify ✅ ─► image ✅ + chart ✅ ─► gate ✅
+operator PR, bad:  changes(true) ─► verify ✅ ─► image ✅ + chart ❌ ─► gate ❌  → "Merging is blocked"
+```
+
+**PR #6: the gate pattern** (`session-operator.yml`)
+- Triggers have **no `paths:`** anymore: the workflow runs on every PR and every push to main, so the required check always reports.
+- **`changes` job** (≈5 s, no third-party action): `git diff --name-only <base> HEAD` with `fetch-depth: 0`. Base = `github.event.pull_request.base.sha` on PRs, `github.event.before` on pushes. Output `operator=true` if any path starts with the operator folder or is the workflow file. Base not found → `operator=true` (fail safe: when in doubt, test).
+- Only `verify` has `if: needs.changes.outputs.operator == 'true'`. `image`/`chart` need `verify`, and GitHub skips a job automatically when a job it needs was skipped or failed, so one `if:` controls the chain.
+- **`gate` job:** `if: always()` + `needs: [changes, verify, image, chart]`, reads `toJSON(needs)` with `jq`.
+  - operator changed → every job must be `success`; nothing changed → `success` or `skipped`; `failure`/`cancelled` are never OK.
+  - Why `always()`: otherwise gate is *skipped* when verify fails, and a skipped required check counts as **passed**.
+  - Why strict when operator changed: verify ❌ → image/chart ⏭. Without the strict rule, "nothing failed among image/chart" would pass.
+  - The gate is the aggregator, so it must run last. New jobs only need adding to its `needs:` (in the same reviewed PR); the ruleset never changes.
+- **Version-bump step** (PR only, in `chart`, `fetch-depth: 0`): if `git diff --quiet $BASE HEAD -- dist/chart` says the chart changed, the version must be plain `X.Y.Z` and higher than main's (`git show $BASE:./dist/chart/Chart.yaml | yq .version`, compared with `sort -V`, so `0.1.10 > 0.1.9`). No Chart.yaml on main = new chart = OK. It compares with git main, not ECR, so PRs need no AWS access.
+- `concurrency.cancel-in-progress` stays PR-only (from 3-2d).
+
+**3-2e-5: `gate` is required.** Ruleset `protect-main` → "Require status checks to pass" → `gate`, source GitHub Actions (`integration_id: 15368`, so only a check posted by Actions counts and nobody can fake a green status through the API). "Require branches to be up to date" **off** (solo: it would force updating every PR after each merge). A check can only be picked once it has reported at least once, which is why this step came last.
+
+**PR #10: the gate explains *why*** (3-2e-6)
+- On red, the gate lists the run's failed/cancelled jobs (`gh api …/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs`) and repeats their `::error::` annotations (`…/check-runs/<id>/annotations`, minus GitHub's generic "Process completed with exit code 1"). Gate permissions: `actions: read` + `checks: read` (read-only), `GH_TOKEN: ${{ github.token }}`. Best effort: the verdict stays red even if the API call fails.
+- Annotation path fix: `::error file=` needs the path **from the repo root**. `git rev-parse --show-prefix` + `dist/chart/Chart.yaml`, plus `line=` of the `version:` line. GitHub shows an annotation inline in "Files changed" only if that file is in the PR's diff; otherwise it's in the Checks tab with a link.
+
+**Tests run on GitHub, on purpose** (stacked draft PRs with `--base <feature branch>`, so the diff holds only the test change and the new workflow is the one that runs):
+| Test | Expected | Result |
+|---|---|---|
+| Real PR #6 (workflow change) | all run, gate 🟢 | ✅ |
+| Template changed, version 0.1.0 | chart ❌ "Bump 'version'", gate 🔴 `not OK: chart` | ✅ |
+| Same + version 0.1.1 | `version bump OK: 0.1.0 -> 0.1.1`, gate 🟢 | ✅ (closed, nothing published) |
+| Docs only | `operator=false`, 3 jobs skipped, gate 🟢 in ≈10 s | ✅ |
+| Red PR after the rule | `mergeStateStatus: BLOCKED` | ✅ |
+| Gate reasons (PR #11) | `[chart (…)] chart changed but version is 0.1.0…` in the gate | ✅ |
+
+**Gotchas / lessons**
+- First docs-only test showed `operator=true`: the test branch was created while still on the previous test branch, so it carried its chart commits. The detection was right. Fix: `git rebase --onto <new base> <old base> <branch>` + `git push --force-with-lease` (fine on a test branch; the ruleset protects main only).
+- Closing a PR doesn't delete its branch; `gh pr close --delete-branch` does. `git fetch --prune` removes stale local copies of deleted remote branches.
+- On main, a Go-only merge prints "0.1.0 is already in ECR, not published": correct (chart unchanged) but noisy; backlog.
+- PR run (`pull_request`) decides **whether** you may merge; main run (`push`) **publishes** after the merge. `gh pr merge --auto --squash` merges by itself once the gate passes (needs repo setting "Allow auto-merge").
+
+**Verify any time**
+```bash
+gh api repos/laxmikanth80/buildwithlaks/rulesets --jq '.[] | "\(.id) \(.name)"'
+gh api repos/laxmikanth80/buildwithlaks/rulesets/<id> --jq '.rules[] | select(.type=="required_status_checks") | .parameters'
+gh pr checks <pr>                     # gate must be "pass"
+gh pr view <pr> --json mergeStateStatus   # CLEAN = mergeable, BLOCKED = required check not green
+```
+
+**Backlog from this step:** fail-fast `precheck` job (version bump, helm lint, trivy ≈15 s before the 4-min envtest; gate stays last); main-only "already in ECR" warning only when `dist/chart` changed. **Next: 3-3**, `modules/session-bootstrap` + `session/bootstrap` (Terraform installs the operator from ECR and creates the `Session`).
+
 ---
 
 ## 4. Done ✅ (2026-12-09): repo + https://buildwithlaks.com
