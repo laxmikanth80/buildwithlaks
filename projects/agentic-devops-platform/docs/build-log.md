@@ -473,6 +473,60 @@ gh pr view <pr> --json mergeStateStatus   # CLEAN = mergeable, BLOCKED = require
 
 **Backlog from this step:** fail-fast `precheck` job (version bump, helm lint, trivy ≈15 s before the 4-min envtest; gate stays last); main-only "already in ECR" warning only when `dist/chart` changed. **Next: 3-3**, `modules/session-bootstrap` + `session/bootstrap` (Terraform installs the operator from ECR and creates the `Session`).
 
+### 2026-12-29: M1 step 5a-3-3 done ✅ (`session-bootstrap`: Terraform installs the operator and creates the Session)
+**Goal:** at every session start, Terraform installs the session-operator into the fresh EKS cluster (chart from ECR, image pinned by digest) and creates the `Session` object. At destroy, the Session goes first, so the operator drains ALBs/NLBs/EBS before the cluster is deleted. (`buildwithlaks-infra` PR #23, merge `62b4f33`.)
+
+```
+live/core/ecr ─────────────────────┐ (repository_urls: no account ID in git)
+live/core/network, kms ─► session/nat ─► session/eks ─► session/bootstrap   ← NEW
+                                              │  cluster_name, endpoint, CA
+                                              ▼
+                              helm_release  "session-operator"  (OCI chart 0.1.0, image @sha256)
+                              kubectl_manifest "Session"         (wait = true)
+create: nat → eks → bootstrap        destroy: bootstrap (Session → operator) → eks → nat
+```
+
+**Concepts (3-3a)**
+- **Separate unit, not more code in `eks-cluster`:** providers are configured *before* resources are created, so the helm/kubectl providers can't use the endpoint/CA of a cluster created in the same apply. In a separate unit, `dependency "eks"` hands over real values. General rule: infrastructure and what runs on it live in different states.
+- **EKS login = exec, a fresh token per call.** An EKS token is a presigned STS `GetCallerIdentity` URL (`k8s-aws-v1.<base64>`), made locally from your AWS credentials; EKS asks STS who signed it, then checks the access entries (`admin`, `ci` → ClusterAdmin, API mode). Valid **15 min, fixed by EKS, not configurable**: it's a bearer token with no revocation, so short expiry *is* the revocation. Don't confuse it with the AWS credentials (1-12 h, configurable). `data "aws_eks_cluster_auth"` fetches ONE token at plan time, so a long apply or a slow drain at destroy fails halfway with `Unauthorized`; `exec { command = "aws", args = ["eks","get-token",…] }` asks for a new one on every call, like kubectl's kubeconfig.
+- **Finalizer = "don't delete me yet".** Deleting an object with a finalizer only sets `deletionTimestamp`; it disappears when the controller that added it removes it. Analogy: the Session is the rental contract, the operator the removal company, the cluster the building. Fire the removal company before the flat is empty → the contract never ends (destroy hangs) or the building is demolished with furniture inside (orphaned ALBs/NLBs keep billing).
+- **`wait = true`** on the Session: Terraform waits until the object is *really* gone (operator drained and removed the finalizer), not just "deletion requested". **`depends_on = [helm_release.operator]`**: create operator → Session; destroy Session → operator.
+- **Nodes pull from ECR with no new IAM:** the pinned EKS module (v21.30.2, `eks-managed-node-group/main.tf`) attaches `AmazonEC2ContainerRegistryReadOnly` to the node role; the kubelet pulls with the node role, through fck-nat (no VPC endpoints). The AWS-managed KMS key needs no grant. The *chart* is pulled by Terraform with your/CI's credentials, not by the nodes.
+
+**Module `modules/session-bootstrap` (3-3b)**
+- Providers pinned after checking releases: `hashicorp/helm ~> 3.3`, `alekc/kubectl ~> 3.0` (v3 = plugin framework, out 2 months, 4 patches; no old state to migrate), `aws ~> 6.75`.
+- `ephemeral "aws_ecr_authorization_token"` (Terraform ≥ 1.10) feeds the helm provider's `registries` block: the `helm registry login` of 3-2c, with the password **never written to state** (a `data` source would store it for 12 h).
+- One input `chart_repository_url` (`<registry>/adp/charts/session-operator`) → `split("/")[0]` = registry host, `dirname` = `oci://…/adp/charts`, `basename` = chart name.
+- `local.eks_token_args` shared by both providers; kubectl provider `load_config_file = false`, so it never applies to whatever `~/.kube/config` points at (e.g. kind).
+- `helm_release`: `atomic = true` (failed install rolled back), `wait = true` (Deployment Ready before the Session), `timeout = 300`, `set = [{ name = "manager.image.repository", value = "<repo>@<digest>" }]`. Helm provider v3 syntax: `set` and `kubernetes` are **attributes** (`= [{…}]`, `= {…}`); most blog posts still show v2 blocks.
+- `kubectl_manifest` (not `kubernetes_manifest`: that one reads the CRD schema at **plan** time, and the CRD doesn't exist until Helm installs it in the same apply). Body built with `yamlencode({…})`, so validate checks the structure. `spec.drainTimeout` from `drain_timeout_minutes` (default 15, the CRD default; validation 1-60); `timeouts { delete = drain + 10m }`, so the operator gives up first (`DrainTimedOut`) and Terraform only fails if even that never happens.
+- Validations: `chart_version` = X.Y.Z, `image_digest` = `sha256:<64 hex>`: typos fail at plan, before touching the cluster.
+- No `aws` provider block (root.hcl generates it); no `protectedNamespaces` (the CRD default already contains `session-operator-system`). Checked in a scratch copy first: fmt, init, validate; Checkov has nothing to scan (no AWS resources).
+
+**Unit `session/bootstrap` + CI (3-3c)**
+- `dependency "eks"` with `mock_outputs` allowed for **`init`/`validate` only**: between sessions the eks state is empty. Not for `plan` (unlike `deploy-role`): a plan against `https://mock.eks.invalid` would time out confusingly; without a cluster it must fail loudly ("has no outputs"). `bW9jaw==` = base64 `mock`.
+- `dependency "ecr"` has no mocks (ECR is a `live/` unit and always exists). `repository_urls["charts/session-operator"]` / `["session-operator"]` → no account ID in git.
+- Pinned inputs, changed by PR: `chart_version = "0.1.0"`; `image_digest` = the **tagged** image index of the newest operator build (tag `ad7807d…`, merge of app PR #10). Containerd resolves the index to the arm64 image. Found with `sort_by(imageDetails[?imageTags], &imagePushedAt)[-1]`.
+- `plan.sh` (step 4, session dry-runs): a session unit with a **`.ci-validate-only`** marker file runs `terragrunt validate` instead of `plan` → PR comment "🧪 validate ok (plan needs a live cluster: planned when a session starts)". Marker file instead of a hard-coded unit name: the unit declares it needs a cluster; Argo CD (M2) can reuse it. A failed plan of nat/eks is still reported as before.
+- Lock file committed in the unit (`.terraform.lock.hcl`), never in `modules/`.
+- PR #23 plan comment: every `live/` + `account/` unit `+0 ~0 -0`, bootstrap "validate ok", eks/nat dry runs +39/+11 unchanged. AI review: "No resource changes".
+
+**Gotchas / lessons**
+- Infra repo ruleset has **`strict: true`** ("require branches up to date"), unlike the app repo: after any merge, other open PRs are `BEHIND` and need a rebase + fresh checks ("2 of 2 required status checks are expected"). For Dependabot PRs comment `@dependabot rebase` (pushing to its branch yourself makes it stop maintaining the PR); for your own branch `git rebase origin/main` + `git push --force-with-lease`. Merge in an order that avoids rebasing twice.
+- Merged Dependabot #22 (configure-aws-credentials 6.3.3, codeql-action 4.39.7; SHAs checked against the tags, an annotated tag needs one more lookup to reach the commit) and #21 (boto3 1.45.5, used only by the AI reviewer). Workflow/script-only merges don't start infra-apply (`paths:` = `account/`, `projects/`, `common.hcl`, `.terraform-version`).
+- A leftover vim swap file (`.plan.sh.swp`) showed up as untracked: delete it, never commit it.
+
+**Verify any time**
+```bash
+cd buildwithlaks-infra/projects/agentic-devops-platform/session/bootstrap
+terragrunt run -- validate            # works between sessions (eks mocks)
+terragrunt plan                       # fails on purpose without a session: "eks … has no outputs"
+aws ecr describe-images --repository-name adp/session-operator \
+  --query 'sort_by(imageDetails[?imageTags], &imagePushedAt)[-1].{tag:imageTags[0],digest:imageDigest}' --output table
+```
+
+**Next: 3-4**, shrink `session-down.sh` to the out-of-cluster leak sweep and settle how a session is started/stopped; then **3-5**, the first real session (operator Running, Session Active, destroy with no leaks, ≈ $0.40).
+
 ---
 
 ## 4. Done ✅ (2026-12-09): repo + https://buildwithlaks.com
